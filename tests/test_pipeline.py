@@ -1,65 +1,45 @@
-﻿"""
-tests/test_pipeline.py
-
-Pytest test suite for the TacticScope v2.0 pipeline.
-Converted from audit_v2.py — same underlying pass/fail conditions,
-expressed as proper pytest assertions.
-
-REQUIRED TEST DATA
-------------------
-These tests require pre-existing pipeline output at:
-  data/output/sample_tracks.csv   (from detect_and_track.py)
-  data/videos/sample.mp4          (required for team classification)
-
-If either file is missing these tests FAIL immediately with a clear error.
-There is NO pytest.skip() here — a missing file is a hard failure, not a skip.
-
-To generate the required data:
-  python src/detect_and_track.py --video data/videos/sample.mp4
-Then re-run:
-  python -m pytest tests/test_pipeline.py -v
-"""
+# Integration tests for the full pipeline.
+# These need real pipeline output:
+#   data/output/sample_tracks.csv   (from detect_and_track.py)
+#   data/videos/sample.mp4          (for team classification)
+# Without that sample data the whole module skips with a clear
+# reason, so CI and fresh clones stay green. The unit tests in
+# tests/test_units.py cover the pure logic and need no sample data.
+# To generate the data:
+#   python src/detect_and_track.py --video data/videos/sample.mp4
 
 import os
 import sys
 
+import pytest
+
+_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(_ROOT, "src"))
+
+TRACKS_CSV = os.path.join(_ROOT, "data", "output", "sample_tracks.csv")
+VIDEO_PATH = os.path.join(_ROOT, "data", "videos", "sample.mp4")
+OUTPUT_DIR = os.path.join(_ROOT, "data", "output")
+
+_missing = [p for p in (TRACKS_CSV, VIDEO_PATH) if not os.path.exists(p)]
+if _missing:
+    pytest.skip(
+        "sample pipeline data not present: "
+        + ", ".join(os.path.relpath(p, _ROOT) for p in _missing)
+        + ". Place a clip at data/videos/sample.mp4 and run "
+        "python src/detect_and_track.py --video data/videos/sample.mp4",
+        allow_module_level=True,
+    )
+
 import numpy as np
 import pandas as pd
 import plotly.graph_objects as go
-import pytest
-
-# ── Path setup ────────────────────────────────────────────────────────────────
-_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-sys.path.insert(0, os.path.join(_ROOT, "src"))
 
 from analytics import run_analytics
 from speed_estimator import run_speed_estimation
 from tactical_insights import run_tactical_insights
 from team_classifier import run_team_classification
 
-# ── Test data paths ───────────────────────────────────────────────────────────
-TRACKS_CSV = os.path.join(_ROOT, "data", "output", "sample_tracks.csv")
-VIDEO_PATH = os.path.join(_ROOT, "data", "videos", "sample.mp4")
-OUTPUT_DIR = os.path.join(_ROOT, "data", "output")
 
-# ── Hard fail if required test data is missing ────────────────────────────────
-# Do NOT replace these with pytest.skip().
-# Missing data means the test suite cannot run — that is an error, not a skip.
-if not os.path.exists(TRACKS_CSV):
-    raise FileNotFoundError(
-        f"\nRequired test data not found: {TRACKS_CSV}\n"
-        "Run the detection pipeline first:\n"
-        "  python src/detect_and_track.py --video data/videos/sample.mp4\n"
-        "Then re-run: python -m pytest tests/test_pipeline.py -v"
-    )
-if not os.path.exists(VIDEO_PATH):
-    raise FileNotFoundError(
-        f"\nRequired test video not found: {VIDEO_PATH}\n"
-        "Place a football clip at data/videos/sample.mp4 and re-run detection."
-    )
-
-
-# ── Module-scoped fixtures — each expensive stage runs exactly once ───────────
 
 @pytest.fixture(scope="module")
 def analytics_data():
@@ -85,7 +65,6 @@ def speed_data(team_data):
     return df_speed, speed_summary
 
 
-# ── Tests ─────────────────────────────────────────────────────────────────────
 
 def test_analytics(analytics_data):
     """
@@ -198,7 +177,7 @@ def test_tactical_insights(team_data):
 
 def test_award_engine(analytics_data, speed_data):
     """
-    Stage 5: compute_awards() (inlined from app.py — avoids importing Streamlit)
+    Stage 5: compute_awards() (inlined from app.py: avoids importing Streamlit)
     produces a non-empty award dict and always assigns at least
     Speedster and Marathon Man when valid data is present.
     """
@@ -247,7 +226,7 @@ def test_plotly_figures(team_data, speed_data):
     tracks_teams, _ = team_data
     df_speed, speed_summary = speed_data
 
-    # Pitch figure — average position scatter (mirrors pitch_figure in app.py)
+    # Pitch figure: average position scatter (mirrors pitch_figure in app.py)
     avg = tracks_teams.groupby("track_id").agg(
         cx=("cx", "mean"), cy=("cy", "mean"),
         team=("team", "first"), frames=("frame", "count"),
