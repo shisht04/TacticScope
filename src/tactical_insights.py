@@ -1,39 +1,15 @@
-"""
-TacticScope - Tactical Insights Engine
+# Tactical insights from team-classified tracks. Pure geometry in
+# pixel space, no extra ML:
+#   compactness: mean pairwise distance within a team, per frame
+#   pressing: mean distance to the nearest opponent, per frame
+#   territorial control: detection counts per grid cell, per team
+#   formation: average positions over a frame window, split into
+#     thirds along the pitch axis (x side-on, y behind-goal). Too few
+#     players visible means "unknown", not an invented formation.
+#   key moments: sharp changes in compactness or pressing
+# Officials (team 2) are excluded throughout. Formation labels are
+# estimates and should be shown as such in the UI.
 
-WHAT THIS DOES:
-Pure geometry over team-classified tracking data. Takes the enriched tracks_df
-(with 'team' column from team_classifier.py) and computes:
-
-  1. COMPACTNESS — per-frame average pairwise distance between same-team players.
-     Low = compact defensive shape. High = stretched/attacking. Summarised as
-     mean ± std and a time series for charting.
-
-  2. PRESSING INTENSITY — per-frame average nearest-opponent distance for each
-     team. Low = pressing hard (players close to opponents). High = sitting deep.
-
-  3. TERRITORIAL CONTROL — divide the frame into a grid, count detections per
-     team per cell → produces a dominance map showing which team "owned" each
-     zone of the pitch.
-
-  4. FORMATION SNAPSHOT — at a chosen frame, split each team's players into
-     3 horizontal bands (by Y coordinate: defensive / midfield / attack third)
-     and count players per band to estimate a formation fingerprint like "4-4-2".
-     Also generates a top-down pitch diagram with player dots and convex hulls.
-
-  5. KEY MOMENTS — frames where compactness or pressing changes sharply above
-     a threshold → surfaced as a timeline of tactical events (e.g. "Team A
-     compresses at frame 140", "High press by Team B at frame 280").
-
-DESIGN NOTES:
-- Everything here is pixel-space geometry, no ML / re-training needed.
-- Formation labels are heuristic estimates (band-counting), surfaced honestly
-  as "estimated" in the UI — not ground truth.
-- Ball-free: all insights derived from player positions only (consistent with
-  the project blueprint decision to skip unreliable ball detection).
-- Frame dimensions used for grid / pitch diagram come from the tracks data
-  (max observed cx/cy bounds), not hardcoded — works across different resolutions.
-"""
 
 import numpy as np
 import pandas as pd
@@ -41,13 +17,11 @@ from scipy.spatial import ConvexHull
 from scipy.spatial.distance import cdist
 
 
-# ─────────────────────────────────────────────────────────────────────────────
 # 1. Compactness
-# ─────────────────────────────────────────────────────────────────────────────
 
 def compute_compactness(tracks_df: pd.DataFrame, team_col: str = "team") -> pd.DataFrame:
     """
-    Per-frame compactness for each team (0 and 1 only — excludes officials, team==2).
+    Per-frame compactness for each team (0 and 1 only: excludes officials, team==2).
     Compactness = mean pairwise Euclidean distance between all same-team players
     visible in that frame.
 
@@ -93,9 +67,7 @@ def summarise_compactness(compactness_df: pd.DataFrame) -> dict:
     return result
 
 
-# ─────────────────────────────────────────────────────────────────────────────
 # 2. Pressing Intensity
-# ─────────────────────────────────────────────────────────────────────────────
 
 def compute_pressing(tracks_df: pd.DataFrame, team_col: str = "team") -> pd.DataFrame:
     """
@@ -153,9 +125,7 @@ def summarise_pressing(pressing_df: pd.DataFrame) -> dict:
     return result
 
 
-# ─────────────────────────────────────────────────────────────────────────────
 # 3. Territorial Control
-# ─────────────────────────────────────────────────────────────────────────────
 
 def compute_territorial_control(
     tracks_df: pd.DataFrame,
@@ -208,94 +178,169 @@ def compute_territorial_control(
     }
 
 
-# ─────────────────────────────────────────────────────────────────────────────
 # 4. Formation Snapshot
-# ─────────────────────────────────────────────────────────────────────────────
 
-def estimate_formation(
-    tracks_df: pd.DataFrame,
-    frame_idx: int = None,
-    team_col: str = "team",
-    n_bands: int = 3,
-) -> dict:
-    """
-    Estimates a formation fingerprint for each team.
+def _average_positions(tracks_df, team_col, team_id, frame_lo, frame_hi,
+                       shot_value):
+    # Mean position per track over the window, so one frame of
+    # detection jitter does not decide the formation. Tracks seen
+    # only once or twice in a long window are left out: they are
+    # usually fragments, not players holding a position.
+    window = tracks_df[(tracks_df["frame"] >= frame_lo)
+                       & (tracks_df["frame"] <= frame_hi)
+                       & (tracks_df[team_col] == team_id)]
+    if shot_value is not None and "shot_id" in window.columns:
+        window = window[window["shot_id"] == shot_value]
+    if window.empty:
+        return np.zeros((0, 2))
+    distinct_frames = window["frame"].nunique()
+    min_obs = 3 if distinct_frames >= 10 else 1
+    grouped = window.groupby("track_id").agg(
+        cx=("cx", "mean"), cy=("cy", "mean"), n=("frame", "size"))
+    grouped = grouped[grouped["n"] >= min_obs]
+    return grouped[["cx", "cy"]].to_numpy(dtype=float)
 
-    Approach:
-    - If frame_idx is None, use the median of all frames where BOTH teams
-      have ≥4 players visible — a "typical" frame, not an extreme.
-    - For each team, sort players by Y coordinate (top to bottom = attack to
-      defence in a top-down view -- the "lower" Y in image coords is often
-      closer to the top of screen, and "higher" Y is closer to the bottom).
-      Divide into n_bands (default 3: defence / mid / attack) and count
-      players per band.
-    - Return count tuple e.g. (4, 3, 3) → "4-3-3 (estimated)"
 
-    Returns dict with:
-      'frame_used': int
-      'team_a': {'formation': '4-3-3', 'bands': [4,3,3], 'positions': ndarray}
-      'team_b': same
-      'team_a_hull': ConvexHull vertices or None
-      'team_b_hull': same
-    """
-    # Choose the best frame to snapshot
-    if frame_idx is None:
-        frame_counts = tracks_df[tracks_df[team_col].isin([0, 1])].groupby("frame")[team_col].value_counts().unstack(fill_value=0)
-        # keep frames where both teams have >= 4 players
-        if 0 in frame_counts.columns and 1 in frame_counts.columns:
-            valid = frame_counts[(frame_counts[0] >= 4) & (frame_counts[1] >= 4)]
-            if len(valid) > 0:
-                frame_idx = int(valid.index[len(valid) // 2])  # median frame
-            else:
-                frame_idx = int(tracks_df["frame"].median())
-        else:
-            frame_idx = int(tracks_df["frame"].median())
+def _formation_for_team(pts, own_goal_on_low, n_bands, min_players,
+                        exclude_goalkeeper, axis=0):
+    # Bands are thirds of the team's own spread along the pitch
+    # axis (x in a normal side-on broadcast view, y in a
+    # behind-the-goal tactical view). Using the team's spread (not the full
+    # frame width) keeps this meaningful when the camera is zoomed
+    # into one half. Band order runs defence to attack.
+    result = {"formation": "unknown", "bands": [], "positions": pts,
+              "players_counted": 0, "goalkeeper_excluded": False}
+    if len(pts) < min_players:
+        return result
 
-    snapshot = tracks_df[tracks_df["frame"] == frame_idx]
+    counted = pts
+    if exclude_goalkeeper and len(pts) >= 10:
+        # With nearly a full team visible, a player isolated at one
+        # x extreme is most likely the goalkeeper, who is not part
+        # of the formation string. This is a heuristic: an isolated
+        # striker can look the same, which is why it only applies
+        # with 10+ players and a clear gap.
+        order = np.argsort(pts[:, axis])
+        sorted_x = pts[order, axis]
+        spread = sorted_x[-1] - sorted_x[0]
+        left_gap = sorted_x[1] - sorted_x[0]
+        right_gap = sorted_x[-1] - sorted_x[-2]
+        if spread > 0 and max(left_gap, right_gap) >= 0.12 * spread:
+            drop = order[0] if left_gap >= right_gap else order[-1]
+            counted = np.delete(pts, drop, axis=0)
+            result["goalkeeper_excluded"] = True
 
-    result = {"frame_used": frame_idx, "team_a": {}, "team_b": {}}
+    if len(counted) < min_players - 1:
+        return result
 
-    for team_id, key in [(0, "team_a"), (1, "team_b")]:
-        pts = snapshot[snapshot[team_col] == team_id][["cx", "cy"]].to_numpy()
-        if len(pts) < 2:
-            result[key] = {"formation": "unknown", "bands": [], "positions": pts}
-            result[f"{key}_hull"] = None
-            continue
+    x_min, x_max = counted[:, axis].min(), counted[:, axis].max()
+    if x_max - x_min < 1:
+        return result
+    edges = np.linspace(x_min, x_max, n_bands + 1)
+    # Last band includes its right edge so the furthest player counts.
+    band_index = np.clip(np.searchsorted(edges, counted[:, axis], side="right") - 1,
+                         0, n_bands - 1)
+    bands = [int((band_index == b).sum()) for b in range(n_bands)]
+    if not own_goal_on_low:
+        bands = bands[::-1]
 
-        # Band split by Y coordinate
-        y_sorted = np.sort(pts[:, 1])
-        band_size = len(y_sorted) / n_bands
-        bands = []
-        for b in range(n_bands):
-            lo = b * band_size
-            hi = (b + 1) * band_size
-            in_band = ((pts[:, 1] >= y_sorted[max(0, int(lo))]) &
-                       (pts[:, 1] < y_sorted[min(len(y_sorted)-1, int(hi))]))
-            bands.append(int(in_band.sum()))
-
-        # Normalise so the smallest band = 1 (goalkeeper excluded from formation string)
-        formation_str = "-".join(str(b) for b in bands if b > 0)
-
-        hull = None
-        if len(pts) >= 3:
-            try:
-                hull = ConvexHull(pts)
-            except Exception:
-                hull = None
-
-        result[key] = {
-            "formation": formation_str,
-            "bands": bands,
-            "positions": pts,
-        }
-        result[f"{key}_hull"] = hull
-
+    result["bands"] = bands
+    result["players_counted"] = int(len(counted))
+    # An empty middle third means the team sat in two lines, so the
+    # string drops the zero ("5-6", not "5-0-6"). The raw bands list
+    # above keeps the zero for anyone who wants the full split.
+    result["formation"] = "-".join(str(b) for b in bands if b > 0)
     return result
 
 
-# ─────────────────────────────────────────────────────────────────────────────
+def estimate_formation(tracks_df, frame_idx=None, team_col="team",
+                       n_bands=3, window_frames=50, min_players=7,
+                       exclude_goalkeeper=True, axis="auto"):
+    # Formation estimate from average positions over a window of
+    # frames around frame_idx (default: a typical frame where both
+    # teams are visible). Players are split into thirds along the
+    # pitch axis: axis="x" for a side-on broadcast view, axis="y"
+    # for a behind-the-goal view where pitch length runs vertically
+    # in the frame. axis="auto" (default) picks whichever axis
+    # separates the two team centroids more, since the teams sit in
+    # opposite halves along the pitch length.
+    #
+    # With fewer than min_players averaged positions for a team the
+    # formation is "unknown" with empty bands. A zoomed clip showing
+    # 3 players per team cannot support a formation call, and
+    # inventing one (the old equal-count bands always produced
+    # something like 1-1-1) is worse than saying so.
+    #
+    # Returns frame_used, team_a/team_b dicts with formation, bands,
+    # positions, players_counted, goalkeeper_excluded, plus
+    # team_a_hull/team_b_hull (ConvexHull or None).
+    if tracks_df.empty:
+        empty = {"formation": "unknown", "bands": [],
+                 "positions": np.zeros((0, 2)), "players_counted": 0,
+                 "goalkeeper_excluded": False}
+        return {"frame_used": 0, "team_a": dict(empty), "team_b": dict(empty),
+                "team_a_hull": None, "team_b_hull": None}
+
+    if frame_idx is None:
+        both = tracks_df[tracks_df[team_col].isin([0, 1])]
+        counts = (both.groupby("frame")[team_col].value_counts()
+                  .unstack(fill_value=0))
+        frame_idx = int(tracks_df["frame"].median())
+        if 0 in counts.columns and 1 in counts.columns:
+            valid = counts[(counts[0] >= 4) & (counts[1] >= 4)]
+            if len(valid) > 0:
+                frame_idx = int(valid.index[len(valid) // 2])
+
+    # Stay inside one shot: averaging positions across a camera cut
+    # mixes two different views of the pitch.
+    shot_value = None
+    if "shot_id" in tracks_df.columns:
+        at_frame = tracks_df[tracks_df["frame"] == frame_idx]
+        if not at_frame.empty:
+            shot_value = at_frame["shot_id"].mode().iloc[0]
+
+    half = max(0, window_frames // 2)
+    positions = {}
+    for team_id, key in [(0, "team_a"), (1, "team_b")]:
+        positions[key] = _average_positions(
+            tracks_df, team_col, team_id, frame_idx - half,
+            frame_idx + half, shot_value)
+
+    if axis == "auto":
+        axis = "x"
+        if len(positions["team_a"]) and len(positions["team_b"]):
+            gap = np.abs(positions["team_a"].mean(axis=0)
+                         - positions["team_b"].mean(axis=0))
+            axis = "y" if gap[1] > gap[0] else "x"
+
+    # The team sitting further left (or higher, on the y axis) is
+    # assumed to defend that goal, so its bands read from that end;
+    # the other team reads from the opposite end. Both then come
+    # out as defence-midfield-attack.
+    axis_idx = 1 if axis == "y" else 0
+    centroids = {key: (pts[:, axis_idx].mean() if len(pts) else None)
+                 for key, pts in positions.items()}
+    result = {"frame_used": int(frame_idx), "axis_used": axis}
+    for key in ("team_a", "team_b"):
+        other = "team_b" if key == "team_a" else "team_a"
+        own_low = True
+        if centroids[key] is not None and centroids[other] is not None:
+            own_low = centroids[key] <= centroids[other]
+        team_result = _formation_for_team(
+            positions[key], own_low, n_bands, min_players,
+            exclude_goalkeeper, axis=axis_idx)
+        result[key] = team_result
+        hull = None
+        if len(positions[key]) >= 3:
+            try:
+                hull = ConvexHull(positions[key])
+            except Exception:
+                hull = None
+        result[f"{key}_hull"] = hull
+    return result
+
+
 # 5. Key Moments Detection
-# ─────────────────────────────────────────────────────────────────────────────
 
 def detect_key_moments(
     compactness_df: pd.DataFrame,
@@ -366,9 +411,7 @@ def detect_key_moments(
     return events
 
 
-# ─────────────────────────────────────────────────────────────────────────────
 # Public entry point
-# ─────────────────────────────────────────────────────────────────────────────
 
 def run_tactical_insights(tracks_df: pd.DataFrame, team_col: str = "team") -> dict:
     """

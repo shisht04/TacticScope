@@ -1,175 +1,175 @@
-"""
-TacticScope - Speed Estimator
-
-WHAT THIS DOES:
-Given the tracks DataFrame (frame, track_id, cx, cy) and the video FPS,
-computes per-player speed metrics:
-
-  - Per-frame instantaneous speed (pixels/sec), smoothed with a rolling window
-    to suppress detection jitter (single-frame bbox jumps that aren't real
-    player movement)
-  - Top speed (max of the smoothed series)
-  - Average speed (mean across all frames where the track is visible)
-  - Sprint count: number of distinct sprint bouts where speed exceeds a
-    clip-level threshold (default: 75th percentile of all smoothed speeds)
-  - Sprint frames: list of frame indices during sprints (useful for the
-    frame-scrubber / key moment detection in tactical_insights.py)
-
-WHY PIXELS/SEC NOT KM/H:
-Converting to real-world units requires a homography (mapping pixel coords
-to pitch coordinates in metres). That requires manual calibration per video
-(picking 4+ known pitch points) and is finicky across camera angles --
-noted as a stretch goal in the blueprint. Pixel-based speed is still a
-meaningful RELATIVE metric: rankings and sprint counts are valid, and the
-unit is surfaced honestly in the UI.
-
-WHY ROLLING SMOOTHING:
-YOLOv8's detected bounding box centre can jump a few pixels frame-to-frame
-even for a stationary player (detector noise). Without smoothing, this
-shows up as noise in the speed signal. A 5-frame rolling mean suppresses
-this while still capturing genuine player bursts.
-
-RUN (standalone test):
-    python src/speed_estimator.py --csv data/output/sample_tracks.csv --fps 25
-"""
+# Speed estimation in pixels per second.
+# Real-world units would need pitch calibration (homography), so speed
+# stays in px/s and is honest about being a relative metric.
+#
+# Steps that cross a long frame gap, a camera cut (shot_id change), or
+# imply an impossible speed are rejected instead of showing up as a
+# huge spike. That happens when tracking loses a player and the ID
+# lands on someone else, or the broadcast cuts to a replay.
 
 import argparse
 
 import numpy as np
 import pandas as pd
 
+try:
+    from track_utils import (MAX_BODY_HEIGHTS_PER_SEC, MAX_GAP_FRAMES,
+                             MAX_SPEED_PX_S, shot_ids, step_data)
+except ImportError:  # imported as src.speed_estimator from repo root
+    from src.track_utils import (MAX_BODY_HEIGHTS_PER_SEC, MAX_GAP_FRAMES,
+                                 MAX_SPEED_PX_S, shot_ids, step_data)
 
-# ----------------------------------------------------------------------------
-# Core computation
-# ----------------------------------------------------------------------------
 
-def compute_speed_per_frame(
-    df: pd.DataFrame,
-    fps: float,
-    smooth_window: int = 5,
-) -> pd.DataFrame:
-    """
-    Adds a 'speed_px_per_sec' column to the dataframe (one value per row).
+def _smooth_segment(values, smooth_window):
+    # Median first to kill single-frame jitter, then a rolling mean.
+    if len(values) == 0:
+        return values
+    series = pd.Series(values, dtype=float)
+    median = series.rolling(window=3, min_periods=1, center=True).median()
+    return median.rolling(window=max(1, smooth_window), min_periods=1,
+                          center=True).mean().to_numpy()
 
-    Steps:
-      1. Sort each track by frame
-      2. Compute displacement between consecutive frames: sqrt(Δcx² + Δcy²)
-      3. Multiply by FPS to get pixels/second (displacement is per-frame, not
-         per-second)
-      4. Apply a rolling mean over `smooth_window` frames within each track
-      5. Fill the very first frame of each track (no predecessor) with 0
-    """
+
+def compute_speed_per_frame(df, fps, smooth_window=5,
+                            max_gap_frames=MAX_GAP_FRAMES,
+                            max_speed_px_s=MAX_SPEED_PX_S,
+                            max_body_heights_per_sec=MAX_BODY_HEIGHTS_PER_SEC):
+    # Adds speed_px_per_sec. The first row of each continuous stretch
+    # of a track gets 0: there is no previous position to measure from.
+    # Smoothing never crosses a rejected step, so speed from before a
+    # camera cut does not bleed into the frames after it.
     df = df.copy().sort_values(["track_id", "frame"]).reset_index(drop=True)
+    fps = float(fps) if fps and float(fps) > 0 else 25.0
+    speeds = np.zeros(len(df), dtype=float)
 
-    speed_col = []
     for _, group in df.groupby("track_id", sort=False):
-        coords = group[["cx", "cy"]].to_numpy()
-        # displacement per frame transition
-        diffs = np.diff(coords, axis=0)
-        step_dists = np.sqrt((diffs ** 2).sum(axis=1))
-        # convert to per-second
-        speeds_raw = np.concatenate([[0.0], step_dists * fps])
-        # rolling smooth within track
-        series = pd.Series(speeds_raw)
-        speeds_smooth = (
-            series.rolling(window=smooth_window, min_periods=1, center=True)
-            .mean()
-            .to_numpy()
-        )
-        speed_col.extend(speeds_smooth.tolist())
+        idx = group.index.to_numpy()
+        steps = step_data(group, fps=fps, max_gap_frames=max_gap_frames,
+                          max_speed_px_s=max_speed_px_s,
+                          max_body_heights_per_sec=max_body_heights_per_sec)
+        raw = np.zeros(len(group), dtype=float)
+        if len(steps["dist"]):
+            ok = steps["valid"]
+            raw[1:][ok] = steps["dist"][ok] * fps / steps["dframe"][ok]
+            # Segment starts: first row, plus any row whose incoming
+            # step was rejected.
+            starts = np.concatenate([[0], np.where(~ok)[0] + 1])
+        else:
+            starts = np.array([0])
+        ends = np.concatenate([starts[1:], [len(group)]])
+        smoothed = np.zeros(len(group), dtype=float)
+        for start, end in zip(starts, ends):
+            smoothed[start:end] = _smooth_segment(raw[start:end], smooth_window)
+        speeds[idx] = smoothed
 
-    df["speed_px_per_sec"] = speed_col
+    df["speed_px_per_sec"] = speeds
     return df
 
 
-def compute_speed_summary(
-    df_with_speed: pd.DataFrame,
-    sprint_percentile: float = 75.0,
-    min_sprint_frames: int = 3,
-) -> pd.DataFrame:
-    """
-    Produces a per-track speed summary DataFrame:
+def _sprint_bouts(speeds, frames, shots, threshold, min_sprint_frames):
+    # Count runs above the threshold. A bout breaks when the speed
+    # drops, the shot changes, or frames skip: a gap bigger than the
+    # track's usual frame step means we did not actually see the
+    # player sprinting through those frames. Using the usual step
+    # (instead of assuming 1) keeps frame_stride clips working.
+    if threshold <= 0 or len(speeds) == 0:
+        return 0, []
+    dframe = np.diff(frames)
+    positive_steps = dframe[dframe > 0]
+    usual_step = np.median(positive_steps) if len(positive_steps) else 1
 
-      track_id | avg_speed | top_speed | sprint_count | sprint_frames
+    count = 0
+    sprint_frames = []
+    run = []
 
-    sprint_percentile: speeds above this percentile of the clip are
-        classified as "sprinting". 75th percentile is a reasonable
-        threshold that labels the fastest ~25% of movement bursts as sprints
-        without overcounting normal jogging.
+    def close_run():
+        nonlocal count
+        if len(run) >= min_sprint_frames:
+            count += 1
+            sprint_frames.extend(frames[i] for i in run)
 
-    min_sprint_frames: a sprint bout must last at least this many consecutive
-        frames to count (avoids counting single-frame noise spikes).
-    """
+    for i in range(len(speeds)):
+        continues = (
+            i > 0 and run
+            and shots[i] == shots[i - 1]
+            and 0 < frames[i] - frames[i - 1] <= max(usual_step * 1.5, usual_step)
+        )
+        if speeds[i] > threshold and (not run or continues):
+            run.append(i)
+        elif speeds[i] > threshold:
+            close_run()
+            run = [i]
+        else:
+            close_run()
+            run = []
+    close_run()
+    return count, [int(f) for f in sprint_frames]
+
+
+def compute_speed_summary(df_with_speed, sprint_percentile=75.0,
+                          min_sprint_frames=3):
+    # Per-track avg/top speed and sprint count. The sprint threshold
+    # is a percentile of the clip's positive speeds, so it adapts to
+    # resolution and camera zoom. Stationary frames (speed 0) are
+    # left out of the percentile, otherwise a mostly still clip would
+    # call slow jogging a sprint.
     if "speed_px_per_sec" not in df_with_speed.columns:
-        raise ValueError("df must have 'speed_px_per_sec' column -- run compute_speed_per_frame first")
+        raise ValueError("df must have 'speed_px_per_sec' column: "
+                         "run compute_speed_per_frame first")
 
-    # Global sprint threshold (clips vary widely in resolution/FPS so this
-    # is relative to the clip rather than an absolute pixel value)
-    sprint_threshold = float(np.percentile(df_with_speed["speed_px_per_sec"], sprint_percentile))
+    columns = ["track_id", "avg_speed_px_s", "top_speed_px_s",
+               "sprint_count", "sprint_threshold_px_s", "sprint_frames"]
+    if df_with_speed.empty:
+        return pd.DataFrame(columns=columns)
+
+    positive = df_with_speed.loc[df_with_speed["speed_px_per_sec"] > 0,
+                                 "speed_px_per_sec"].to_numpy(dtype=float)
+    if len(positive) == 0 or np.all(positive == positive[0]):
+        # Nobody moved, or everybody moved at one constant speed:
+        # there is no meaningful sprint threshold.
+        threshold = float(positive[0]) if len(positive) else 0.0
+        degenerate = True
+    else:
+        threshold = float(np.percentile(positive, sprint_percentile))
+        degenerate = threshold <= 0
 
     records = []
     for track_id, group in df_with_speed.groupby("track_id"):
         group = group.sort_values("frame")
-        speeds = group["speed_px_per_sec"].to_numpy()
-        frames = group["frame"].to_numpy()
-
-        avg_speed = float(np.mean(speeds))
-        top_speed = float(np.max(speeds))
-
-        # Sprint detection: find runs of consecutive frames above threshold
-        is_sprint = speeds >= sprint_threshold
-        sprint_count = 0
-        sprint_frames_list = []
-        i = 0
-        while i < len(is_sprint):
-            if is_sprint[i]:
-                j = i
-                while j < len(is_sprint) and is_sprint[j]:
-                    j += 1
-                bout_length = j - i
-                if bout_length >= min_sprint_frames:
-                    sprint_count += 1
-                    sprint_frames_list.extend(frames[i:j].tolist())
-                i = j
-            else:
-                i += 1
-
+        speeds = group["speed_px_per_sec"].to_numpy(dtype=float)
+        frames = group["frame"].to_numpy(dtype=float)
+        if degenerate:
+            sprint_count, sprint_frames = 0, []
+        else:
+            sprint_count, sprint_frames = _sprint_bouts(
+                speeds, frames, shot_ids(group), threshold, min_sprint_frames)
         records.append({
             "track_id": int(track_id),
-            "avg_speed_px_s": round(avg_speed, 2),
-            "top_speed_px_s": round(top_speed, 2),
-            "sprint_count": sprint_count,
-            "sprint_threshold_px_s": round(sprint_threshold, 2),
-            "sprint_frames": sprint_frames_list,
+            "avg_speed_px_s": round(float(np.mean(speeds)), 2),
+            "top_speed_px_s": round(float(np.max(speeds)), 2),
+            "sprint_count": int(sprint_count),
+            "sprint_threshold_px_s": round(threshold, 2),
+            "sprint_frames": sprint_frames,
         })
 
-    result = pd.DataFrame(records).sort_values("top_speed_px_s", ascending=False).reset_index(drop=True)
-    return result
+    return (pd.DataFrame(records, columns=columns)
+            .sort_values("top_speed_px_s", ascending=False)
+            .reset_index(drop=True))
 
 
-# ----------------------------------------------------------------------------
-# Public entry point (called by app.py pipeline orchestrator and by analytics)
-# ----------------------------------------------------------------------------
-
-def run_speed_estimation(
-    tracks_df: pd.DataFrame,
-    fps: float,
-    smooth_window: int = 5,
-    sprint_percentile: float = 75.0,
-) -> tuple[pd.DataFrame, pd.DataFrame]:
-    """
-    Returns:
-        tracks_df_with_speed: original df + 'speed_px_per_sec' column
-        speed_summary: per-track summary (avg/top speed, sprints)
-    """
-    df_speed = compute_speed_per_frame(tracks_df, fps, smooth_window)
+def run_speed_estimation(tracks_df, fps, smooth_window=5,
+                         sprint_percentile=75.0,
+                         max_gap_frames=MAX_GAP_FRAMES,
+                         max_speed_px_s=MAX_SPEED_PX_S,
+                         max_body_heights_per_sec=MAX_BODY_HEIGHTS_PER_SEC):
+    # Returns (tracks_df with speed_px_per_sec, per-track summary).
+    df_speed = compute_speed_per_frame(
+        tracks_df, fps, smooth_window, max_gap_frames=max_gap_frames,
+        max_speed_px_s=max_speed_px_s,
+        max_body_heights_per_sec=max_body_heights_per_sec)
     summary = compute_speed_summary(df_speed, sprint_percentile)
     return df_speed, summary
 
-
-# ----------------------------------------------------------------------------
-# Standalone test
-# ----------------------------------------------------------------------------
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
@@ -178,9 +178,8 @@ if __name__ == "__main__":
     args = parser.parse_args()
 
     df = pd.read_csv(args.csv)
-    df_speed, summary = run_speed_estimation(df, args.fps)
-
-    print(f"Speed estimation complete. Clip FPS: {args.fps}")
-    print(f"Sprint threshold: {summary['sprint_threshold_px_s'].iloc[0]} px/s")
-    print("\nTop 10 tracks by top speed:")
-    print(summary.head(10)[["track_id", "avg_speed_px_s", "top_speed_px_s", "sprint_count"]].to_string(index=False))
+    _, summary = run_speed_estimation(df, args.fps)
+    if not summary.empty:
+        print(f"Sprint threshold: {summary['sprint_threshold_px_s'].iloc[0]} px/s")
+        print(summary.head(10)[["track_id", "avg_speed_px_s",
+                                "top_speed_px_s", "sprint_count"]].to_string(index=False))

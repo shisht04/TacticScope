@@ -1,62 +1,113 @@
-"""
-TacticScope - Step 1: Player Detection + Tracking
-
-WHAT THIS DOES:
-1. Loads a pretrained YOLOv8 model (trained on COCO, which includes "person" class)
-2. Runs it frame-by-frame on a video with tracking enabled
-3. YOLOv8's built-in .track() uses ByteTrack under the hood - it assigns each
-   detected person a persistent ID that stays the same across frames (as long
-   as tracking doesn't lose them)
-4. Draws boxes + IDs on each frame, saves an annotated output video
-5. Logs every detection (frame number, track ID, bounding box center) to a CSV
-   -- this CSV is the raw data our analytics layer (Step 2) will consume
-
-WHY model.track() INSTEAD OF model.predict():
-- predict() just detects objects independently in each frame - no memory
-  between frames, so the same player would get treated as a "new" object
-  every frame.
-- track() adds an ID association step (this is where ByteTrack comes in):
-  it predicts where each existing tracked object should be in the next frame
-  (motion prediction) and matches new detections to existing tracks based on
-  position/overlap (IoU). This is what gives us STABLE per-player IDs over
-  time, which we need for trajectories/distance/heatmaps later.
-
-RUN:
-    python src/detect_and_track.py --video data/videos/sample.mp4
-"""
+# Player detection and tracking with YOLOv8 plus ByteTrack
+# (model.track with persist=True keeps IDs across frames).
+# Writes an annotated video, thumbnails, and a tracks CSV with one
+# row per detection: frame, track_id, box, centre, confidence, shot_id.
+#
+# shot_id increments at camera cuts, detected by comparing colour
+# histograms of consecutive processed frames. Downstream speed and
+# distance code refuses to count movement across a cut, because
+# positions before and after a cut are not comparable.
+#
+# cv2 and ultralytics are imported inside the run function so the
+# small helpers below can be unit tested without them.
 
 import argparse
 import csv
 import os
 
-import cv2
-from ultralytics import YOLO
+import numpy as np
 
 
-def run_detection_and_tracking(video_path: str, output_dir: str = "data/output"):
-    os.makedirs(output_dir, exist_ok=True)
+def frame_histogram(frame, bins=32):
+    # Normalised per-channel colour histogram of a BGR frame.
+    # Downsampling first keeps this cheap on full HD frames: the
+    # histogram of every 4th pixel is plenty for cut detection.
+    small = np.asarray(frame)[::4, ::4]
+    if small.size == 0:
+        return np.zeros(bins * 3)
+    parts = []
+    for channel in range(3):
+        hist, _ = np.histogram(small[:, :, channel], bins=bins,
+                               range=(0, 256))
+        total = hist.sum()
+        parts.append(hist / total if total else hist.astype(float))
+    return np.concatenate(parts)
 
-    # yolov8n = "nano" - smallest/fastest variant. Good choice for CPU.
-    # Ultralytics auto-downloads the pretrained weights on first run.
-    model = YOLO("yolov8n.pt")
 
-    cap = cv2.VideoCapture(video_path)
-    if not cap.isOpened():
-        raise FileNotFoundError(f"Could not open video: {video_path}")
+def histogram_distance(hist_a, hist_b):
+    # 0 means identical colour mix, 1 means no overlap at all.
+    return float(np.abs(hist_a - hist_b).sum() / 6.0)
 
-    fps    = cap.get(cv2.CAP_PROP_FPS) or 25
-    width  = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
-    height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
-    total  = int(cap.get(cv2.CAP_PROP_FRAME_COUNT)) or 1
 
-    # ── Extract thumbnail frames before detection ───────────────────────────────
-    video_name = os.path.splitext(os.path.basename(video_path))[0]
-    thumb_dir  = os.path.join(output_dir, "thumbs")
-    os.makedirs(thumb_dir, exist_ok=True)
+def is_scene_cut(prev_hist, curr_hist, threshold=0.45):
+    # Normal play changes the histogram slowly as the camera pans.
+    # A cut to a close-up, replay, or different angle changes it in
+    # one step. 0.45 is a starting point, not a measured constant:
+    # raise it if pans trigger false cuts on a given clip.
+    if prev_hist is None:
+        return False
+    return histogram_distance(prev_hist, curr_hist) > threshold
+
+
+def is_plausible_person_box(x1, y1, x2, y2, frame_w, frame_h):
+    # Mild sanity filter for crowd and background detections: a real
+    # player on the pitch is taller than about 1.5% of the frame
+    # height and not much wider than tall. Very wide boxes are
+    # usually two people merged or a banner.
+    # Minimum height stays small: in a whole-pitch tactical view at
+    # 720p a far-side player is only a few pixels wide and roughly
+    # 15-25 px tall, so an aggressive minimum would delete real
+    # players along with the crowd flicker.
+    w, h = x2 - x1, y2 - y1
+    if w < 3 or h < max(10, 0.012 * frame_h):
+        return False
+    if w > 1.2 * h:
+        return False
+    return True
+
+
+def is_on_pitch(y2, frame_h, pitch_top_frac=0.28):
+    # Pitch-region filter: a detection whose feet (y2) sit above this
+    # fraction of the frame height is in the stands, not on the
+    # pitch, however person-like it looks. Whole-pitch tactical
+    # views put the crowd in the top of the frame and YOLO happily
+    # detects people there.
+    # Default 0.28 was tuned on the sample clip (1280x720, camera
+    # slowly zooming in): the pitch top edge moves from about 0.48
+    # of frame height early in the clip to about 0.30 late, with
+    # far-side players' feet near 0.30 at the end. A fixed line
+    # cannot perfectly separate stands from pitch through a zoom:
+    # 0.28 keeps the far-side players and cuts most of the stands,
+    # but some crowd low in the stands early in the clip still gets
+    # through, and other clips may need a different value.
+    # pitch_top_frac=0 disables the filter.
+    if not pitch_top_frac or pitch_top_frac <= 0:
+        return True
+    return y2 >= pitch_top_frac * frame_h
+
+
+def _try_reset_tracker(model):
+    # Best effort: tracker internals differ between ultralytics
+    # versions, so any failure here is ignored. Even without a reset,
+    # the shot_id column stops downstream code trusting steps that
+    # cross the cut.
+    try:
+        predictor = getattr(model, "predictor", None)
+        trackers = getattr(predictor, "trackers", None) or []
+        for tracker in trackers:
+            reset = getattr(tracker, "reset", None)
+            if callable(reset):
+                reset()
+        return bool(trackers)
+    except Exception:
+        return False
+
+
+def _extract_thumbnails(cv2, cap, total, thumb_dir, video_name):
     thumb_paths = []
     margin = max(1, int(total * 0.05))
-    picks  = [int(total * p) for p in [0.08, 0.28, 0.50, 0.72, 0.92]]
-    picks  = [max(margin, min(p, total - margin)) for p in picks]
+    picks = [int(total * p) for p in (0.08, 0.28, 0.50, 0.72, 0.92)]
+    picks = [max(margin, min(p, total - margin)) for p in picks]
     for i, fnum in enumerate(picks):
         cap.set(cv2.CAP_PROP_POS_FRAMES, fnum)
         ok, frame = cap.read()
@@ -64,75 +115,120 @@ def run_detection_and_tracking(video_path: str, output_dir: str = "data/output")
             path = os.path.join(thumb_dir, f"{video_name}_thumb_{i}.jpg")
             cv2.imwrite(path, frame, [cv2.IMWRITE_JPEG_QUALITY, 88])
             thumb_paths.append(path)
-    cap.release()
+    cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
+    return thumb_paths
+
+
+def run_detection_and_tracking(video_path, output_dir="data/output",
+                               model_name="yolov8n.pt", imgsz=640,
+                               conf=0.35, frame_stride=1,
+                               scene_cut_threshold=0.45,
+                               pitch_top_frac=0.28):
+    # model_name: yolov8n.pt is the CPU-friendly default. On a laptop
+    # without a GPU, yolov8s.pt is noticeably slower per frame.
+    # pitch_top_frac: detections with feet above this fraction of
+    # the frame height are treated as crowd and dropped (0 disables).
+    # frame_stride: process every Nth frame. CSV frame numbers stay
+    # true video frame numbers, and the annotated video is written at
+    # fps / frame_stride so it still plays at the right duration.
+    # Returns (annotated_video_path, tracks_csv_path, thumb_paths).
+    import cv2
+    from ultralytics import YOLO
+
+    frame_stride = max(1, int(frame_stride))
+    os.makedirs(output_dir, exist_ok=True)
+    model = YOLO(model_name)
+
+    cap = cv2.VideoCapture(video_path)
+    if not cap.isOpened():
+        raise FileNotFoundError(f"Could not open video: {video_path}")
+    fps = cap.get(cv2.CAP_PROP_FPS) or 25
+    width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+    height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+    total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT)) or 1
+
+    video_name = os.path.splitext(os.path.basename(video_path))[0]
+    thumb_dir = os.path.join(output_dir, "thumbs")
+    os.makedirs(thumb_dir, exist_ok=True)
+    thumb_paths = _extract_thumbnails(cv2, cap, total, thumb_dir, video_name)
 
     output_video_path = os.path.join(output_dir, f"{video_name}_annotated.mp4")
-    output_csv_path   = os.path.join(output_dir, f"{video_name}_tracks.csv")
+    output_csv_path = os.path.join(output_dir, f"{video_name}_tracks.csv")
 
-    # ── Use avc1 (H.264) — required for browser playback via st.video() ────────
-    # mp4v works on disk but browsers cannot decode it natively.
-    fourcc = cv2.VideoWriter_fourcc(*"avc1")
-    writer = cv2.VideoWriter(output_video_path, fourcc, fps, (width, height))
+    # avc1 (H.264) plays in the browser; mp4v is the fallback.
+    writer_fps = fps / frame_stride
+    writer = cv2.VideoWriter(output_video_path,
+                             cv2.VideoWriter_fourcc(*"avc1"),
+                             writer_fps, (width, height))
     if not writer.isOpened():
-        # avc1 unavailable on this system — fall back, Streamlit will byte-serve it
-        fourcc = cv2.VideoWriter_fourcc(*"mp4v")
-        writer = cv2.VideoWriter(output_video_path, fourcc, fps, (width, height))
+        writer = cv2.VideoWriter(output_video_path,
+                                 cv2.VideoWriter_fourcc(*"mp4v"),
+                                 writer_fps, (width, height))
 
-    rows = []  # will hold: frame_idx, track_id, x1, y1, x2, y2, cx, cy
-
-    # stream=True: memory-efficient frame-by-frame generator
-    # classes=[0]: person only (COCO class 0)
-    results = model.track(
-        source=video_path,
-        classes=[0],
-        persist=True,
-        stream=True,
-        verbose=False,
-    )
-
+    rows = []
+    shot_id = 0
+    prev_hist = None
     frame_idx = 0
-    for r in results:
-        frame = r.orig_img.copy()
+    processed = 0
+    while True:
+        ok, frame = cap.read()
+        if not ok:
+            break
+        if frame_idx % frame_stride != 0:
+            frame_idx += 1
+            continue
 
-        if r.boxes is not None and r.boxes.id is not None:
-            boxes     = r.boxes.xyxy.cpu().numpy()
-            track_ids = r.boxes.id.cpu().numpy().astype(int)
-            confs     = r.boxes.conf.cpu().numpy()
+        hist = frame_histogram(frame)
+        if is_scene_cut(prev_hist, hist, scene_cut_threshold):
+            shot_id += 1
+            _try_reset_tracker(model)
+        prev_hist = hist
 
-            for box, track_id, conf in zip(boxes, track_ids, confs):
-                x1, y1, x2, y2 = box
-                cx, cy = (x1 + x2) / 2, (y1 + y2) / 2
-
+        results = model.track(frame, classes=[0], persist=True,
+                              imgsz=imgsz, conf=conf, verbose=False)
+        result = results[0]
+        annotated = frame.copy()
+        if result.boxes is not None and result.boxes.id is not None:
+            boxes = result.boxes.xyxy.cpu().numpy()
+            track_ids = result.boxes.id.cpu().numpy().astype(int)
+            confs = result.boxes.conf.cpu().numpy()
+            for box, track_id, box_conf in zip(boxes, track_ids, confs):
+                x1, y1, x2, y2 = (float(v) for v in box)
+                if not is_plausible_person_box(x1, y1, x2, y2, width, height):
+                    continue
+                if not is_on_pitch(y2, height, pitch_top_frac):
+                    continue
                 rows.append({
                     "frame": frame_idx,
                     "track_id": int(track_id),
-                    "x1": float(x1), "y1": float(y1),
-                    "x2": float(x2), "y2": float(y2),
-                    "cx": float(cx), "cy": float(cy),
-                    "conf": float(conf),
+                    "x1": x1, "y1": y1, "x2": x2, "y2": y2,
+                    "cx": (x1 + x2) / 2, "cy": (y1 + y2) / 2,
+                    "conf": float(box_conf),
+                    "shot_id": shot_id,
                 })
+                cv2.rectangle(annotated, (int(x1), int(y1)), (int(x2), int(y2)),
+                              (0, 255, 0), 2)
+                cv2.putText(annotated, f"ID {track_id}",
+                            (int(x1), max(0, int(y1) - 10)),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 0), 2)
 
-                cv2.rectangle(frame, (int(x1), int(y1)), (int(x2), int(y2)), (0, 255, 0), 2)
-                cv2.putText(
-                    frame, f"ID {track_id}", (int(x1), int(y1) - 10),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 0), 2
-                )
-
-        writer.write(frame)
+        writer.write(annotated)
+        processed += 1
         frame_idx += 1
+        if processed % 30 == 0:
+            print(f"Processed {processed} frames (video frame {frame_idx})...")
 
-        if frame_idx % 30 == 0:
-            print(f"Processed {frame_idx} frames...")
-
+    cap.release()
     writer.release()
 
+    fieldnames = ["frame", "track_id", "x1", "y1", "x2", "y2",
+                  "cx", "cy", "conf", "shot_id"]
     with open(output_csv_path, "w", newline="") as f:
-        fieldnames = ["frame", "track_id", "x1", "y1", "x2", "y2", "cx", "cy", "conf"]
-        writer_csv = csv.DictWriter(f, fieldnames=fieldnames)
-        writer_csv.writeheader()
-        writer_csv.writerows(rows)
+        csv_writer = csv.DictWriter(f, fieldnames=fieldnames)
+        csv_writer.writeheader()
+        csv_writer.writerows(rows)
 
-    print(f"\nDone. {frame_idx} frames processed.")
+    print(f"\nDone. {processed} frames processed, {shot_id + 1} shot(s) found.")
     print(f"Annotated video: {output_video_path}")
     print(f"Tracking data:   {output_csv_path}")
     return output_video_path, output_csv_path, thumb_paths
@@ -142,6 +238,18 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--video", required=True, help="Path to input video")
     parser.add_argument("--output_dir", default="data/output")
+    parser.add_argument("--model_name", "--model", dest="model_name",
+                        default="yolov8n.pt")
+    parser.add_argument("--imgsz", type=int, default=640)
+    parser.add_argument("--conf", type=float, default=0.35)
+    parser.add_argument("--frame_stride", type=int, default=1)
+    parser.add_argument("--scene_cut_threshold", type=float, default=0.45)
+    parser.add_argument("--pitch_top_frac", type=float, default=0.28,
+                        help="Drop detections with feet above this fraction "
+                             "of frame height (crowd in the stands). 0 disables.")
     args = parser.parse_args()
-
-    run_detection_and_tracking(args.video, args.output_dir)
+    run_detection_and_tracking(
+        args.video, args.output_dir, model_name=args.model_name,
+        imgsz=args.imgsz, conf=args.conf, frame_stride=args.frame_stride,
+        scene_cut_threshold=args.scene_cut_threshold,
+        pitch_top_frac=args.pitch_top_frac)
