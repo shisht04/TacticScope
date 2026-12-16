@@ -1,180 +1,262 @@
-﻿# TacticScope v2.0 — Match Intelligence Platform
+# TacticScope
 
-> Upload a football clip. Get player tracking, team classification, speed analysis, and tactical insights — all in a sleek dark UI.
+Upload a football clip. Get player tracking, team classification, speed
+analysis and tactical insights in a clean light interface.
 
-Built with **YOLOv8 + ByteTrack + Streamlit**.
+Built with YOLOv8, ByteTrack and Streamlit. It runs on a normal laptop
+CPU with no GPU and no paid services.
 
----
-
-## Features
+## What it does
 
 | Module | What it does |
 |---|---|
-| 🔍 **Detection & Tracking** | YOLOv8n detects players, ByteTrack assigns persistent IDs |
-| 👕 **Team Classification** | K-means on jersey colours splits players into Team A / Team B / Officials |
-| ⚡ **Speed Estimation** | Per-player speed (px/s), top speed, sprint count |
-| 🧠 **Tactical Insights** | Compactness, pressing intensity, territorial control, formation snapshots, key moments |
-| 📊 **Dashboard** | 5-view Streamlit app: Match Overview, Player Explorer, Team Battle, Tactical Story, Full Roster |
+| Detection and tracking | YOLOv8 finds players (COCO person class), ByteTrack assigns persistent IDs |
+| Team classification | K-means on jersey colour splits tracks into Team A, Team B and Officials |
+| Speed estimation | Per-player speed in px/s, top speed and sprint count |
+| Tactical insights | Compactness, pressing distance, territorial control, formation estimate, key moments |
+| Dashboard | Five views: Match Overview, Player Explorer, Team Battle, Tactical Story, Full Roster |
 
----
+The interface uses a pitch green and warm paper palette: a dark green
+header band with a pitch-line mark, flat white cards with thin borders,
+chips for the five views and player cards with a pitch-position visual,
+title, team and role line, score pill and stats row. Team A is blue,
+Team B navy and officials amber in every chart.
 
 ## Screenshots
 
-### Home Page
-<img width="1136" height="841" alt="image" src="https://github.com/user-attachments/assets/bd0bdd18-9a3c-4aca-b28e-ae66beaad4a3" />
+Interface preview on an 18 second tactical-camera sample clip. The
+counts visible in these screenshots are from that preview run only and
+are not published as measured pipeline results: see Sample numbers
+below for how real numbers will be produced and reported.
+
+### Home
+
+Upload a clip, pick a CPU preset, analyse.
+
+![Home](assets/home.png)
 
 ### Match Overview
-Score, key-frame previews pulled from the clip, and an auto-generated match story — "no AI guesswork," just tracking data.
+
+Match report, key frames from the clip, match story, MVP card and the
+annotated clip.
 
 ![Match Overview](assets/match-overview.png)
 
 ### Player Explorer
-Click any player on the pitch to pull up their live stats, trajectory, and activity-zone heatmap.
+
+Average player positions on the pitch, with the selected player's card,
+trajectory, activity zones and speed chart.
 
 ![Player Explorer](assets/player-explorer.png)
 
+### Player Deep Dive
+
+Per-player trajectory, activity-zone heatmap and speed over time with
+the sprint threshold marked.
+
+![Player Deep Dive](assets/player-deepdive.png)
+
 ### Team Battle
-Head-to-head comparison across total distance, top speed, average speed, sprint bursts, compactness, and pressing distance.
+
+Head-to-head comparison: distance, top speed, sprints, compactness and
+pressing distance.
 
 ![Team Battle](assets/team-battle.png)
 
 ### Tactical Story
-Estimated formation and territorial control, derived purely from average player positions — plus compactness and pressing intensity tracked frame-by-frame across the match.
+
+Estimated formation and territorial control from average player
+positions, plus the match narrative.
 
 ![Tactical Story](assets/tactical-story.png)
-![Compactness & Pressing Over Time](assets/compactness-timeline.png)
+
+### Compactness and Pressing Over Time
+
+How each team's shape and pressing distance changed frame by frame.
+
+![Compactness and Pressing Over Time](assets/compactness-timeline.png)
 
 ### Full Roster
-All 154 tracked players in a match, filterable by team, goalkeeper, or referee.
+
+Every reliable track as a player card, filterable by team or referee.
 
 ![Full Roster](assets/full-roster.png)
 
-### Player Deep Dive
-Per-player trajectory, activity-zone heatmap, and speed-over-time chart with sprint threshold marked.
-
-![Player Deep Dive](assets/player-deepdive.png)
-
----
-
-## Quick Start
+## Quick start
 
 ```bash
-# 1. Clone
 git clone https://github.com/shisht04/TacticScope.git
 cd TacticScope
 
-# 2. Create venv + install deps
 python -m venv venv
 venv\Scripts\activate        # Windows
 # source venv/bin/activate   # macOS/Linux
 
 pip install -r requirements.txt
-
-# 3. Run
 streamlit run app.py
 ```
 
-Then open `http://localhost:8501` and upload a short football clip (10–20 sec, 720p+).
+Open `http://localhost:8501` and upload a short clip. On CPU, 10 to 20
+seconds at 720p or higher is the sweet spot. The first run downloads the
+model weights, so it takes a little longer.
 
-> **Note:** YOLOv8n weights (`yolov8n.pt`) auto-download on first run (~6 MB). Needs internet access once.
+## CPU presets
 
----
+Whole-pitch clips make players small: far-side players can be a few
+pixels wide at 720p. No preset drops the detection image size below
+640, because a smaller input would miss those players entirely. The
+frame stride does the speed work instead.
 
-## Project Structure
+| Preset | Model | Image size | Frame stride | Notes |
+|---|---|---|---|---|
+| Fast (default) | yolov8n | 640 | 3 | Recommended for most laptops |
+| Balanced | yolov8n | 960 | 3 | Larger input helps find small far-side players, slower |
+| Quality | yolov8s | 1280 | 2 | Larger model at full detail, slow on CPU, keep the clip short |
+
+Stride 3 on a 60 fps clip still tracks at 20 fps. On a 25 to 30 fps
+clip it gives roughly 8 to 10 fps, which is enough for distance and
+speed trends. These presets were chosen for a Ryzen 5 5500U class
+laptop with 16 GB RAM and no dedicated GPU: Fast for everyday use,
+Balanced when far-side players are being missed, Quality only for
+short clips where you can wait.
+
+## How the numbers are kept honest
+
+Earlier versions reported inflated figures on broadcast footage (over
+150 tracked "players", a 1-1-1 formation, absurd top speeds). The
+causes were camera cuts creating new track IDs, speed computed across
+frame gaps, and formation bands that were equal-sized by construction.
+v2.1 fixes those specific problems:
+
+- **Scene cuts:** a histogram change detector records a `shot_id` per
+  detection. Speed and distance never accumulate across a cut.
+- **Gap-aware speed and distance:** steps use the real time between
+  frames, the foot point of the box instead of its centre, and steps
+  that imply impossible speed are rejected instead of counted.
+- **Track cleaning:** very short tracks (crowd flicker, brief false
+  detections) are flagged `is_reliable = False` and kept out of
+  headline counts and the roster. The UI shows reliable tracks out of
+  total detected, so nothing is hidden.
+- **Formation:** average positions over a frame window, split into
+  thirds along the pitch axis. The axis is picked automatically
+  (side-on view versus behind-the-goal view). With too few players
+  visible the answer is "unknown", not an invented formation.
+- **Team colours:** jersey pixels are filtered in HSV space to drop
+  grass green and very dark or washed-out pixels, the median colour is
+  used instead of the mean, and clustering fits on long tracks first
+  so short noisy tracks cannot drag the centres.
+- **Crowd filter:** detections whose feet sit above a configurable
+  pitch-top line (`pitch_top_frac`, default 0.28 of frame height) are
+  ignored, since the stands fill the top of most broadcast frames. The
+  default was measured from a sample clip where the pitch top edge
+  moved from 0.48 to 0.30 of frame height as the camera zoomed, so a
+  fixed line is a compromise: tune it per clip, or set it to 0 to
+  disable.
+
+## Sample numbers
+
+There are no sample metrics in this README right now, on purpose. The
+old table came from a long broadcast highlight clip and the numbers
+were not defensible, so it was removed rather than replaced with
+guessed ones. New numbers will be measured on a short continuous-shot
+clip and added here with the clip details and preset used.
+
+To produce those numbers on a laptop with the dependencies installed:
+
+```bash
+python src/detect_and_track.py --video data/videos/sample_18s.mp4 --model_name yolov8n.pt --imgsz 960 --conf 0.35 --frame_stride 3 --pitch_top_frac 0.28
+python src/analytics.py --csv data/output/sample_18s_tracks.csv
+python src/speed_estimator.py --csv data/output/sample_18s_tracks.csv --fps 60
+python src/team_classifier.py --video data/videos/sample_18s.mp4 --csv data/output/sample_18s_tracks.csv
+```
+
+## Project structure
 
 ```
 tacticscope/
-├── app.py                  # Streamlit app (all 5 views)
-├── requirements.txt
-├── assets/                 # README screenshots
-├── tests/
-│   ├── test_pipeline.py    # Pytest test suite (one test per pipeline stage)
-│   └── check_v2.py         # Manual smoke-test script
-├── data/
-│   ├── videos/             # Put your input clips here (.gitkeep included)
-│   └── output/             # Generated files land here (.gitkeep included)
-└── src/
-    ├── detect_and_track.py  # Step 1: YOLOv8 + ByteTrack
-    ├── analytics.py         # Step 2: Trajectories, distance, heatmaps
-    ├── team_classifier.py   # Step 3: Jersey colour k-means
-    ├── speed_estimator.py   # Step 4: Speed + sprint detection
-    └── tactical_insights.py # Step 5: Compactness, pressing, formation
+  app.py                   Streamlit app, all five views
+  requirements.txt
+  .streamlit/config.toml   Light theme
+  assets/                  README screenshots of the current UI
+  tests/
+    test_units.py          Synthetic unit tests, no video or ML stack needed
+    test_pipeline.py       End-to-end tests, need a sample clip and output
+    check_v2.py            Manual smoke-test script
+  data/
+    videos/                Input clips (gitignored)
+    output/                Generated files (gitignored)
+  src/
+    detect_and_track.py    YOLOv8 + ByteTrack, scene cuts, pitch filter
+    track_utils.py         Shared step rules for speed and distance
+    analytics.py           Distance, trajectories, heatmaps, track cleaning
+    team_classifier.py     Jersey colour k-means
+    speed_estimator.py     Speed and sprint detection
+    tactical_insights.py   Compactness, pressing, territory, formation
 ```
 
----
+## Running tests
 
-## Running Tests
+Unit tests use synthetic data only and need just numpy, pandas, scipy
+and matplotlib:
 
-Tests require pipeline output to exist first (run `detect_and_track.py` once):
+```bash
+python -m pytest tests/test_units.py -v
+# or without pytest:
+python -m unittest tests.test_units -v
+```
+
+They cover gap-aware speed (a teleport after a gap must not become a
+speed spike), distance across gaps and cuts, formation unknown with
+few players, a synthetic 4-4-2 layout on both pitch axes, track
+cleaning, jersey colour filtering and the pitch filter. GitHub Actions
+runs them on every push and pull request.
+
+The pipeline tests need real output first and skip cleanly without it:
 
 ```bash
 python src/detect_and_track.py --video data/videos/sample.mp4
 python -m pytest tests/test_pipeline.py -v
 ```
 
----
+## Tech stack
 
-## Tech Stack
+- Detection: Ultralytics YOLOv8 (COCO person class), yolov8n by default
+- Tracking: ByteTrack via `model.track()`
+- Clustering: scikit-learn KMeans, k=3 (Team A, Team B, Officials)
+- Dashboard: Streamlit with Plotly charts
+- Speed and distance: pixel units, gap-aware, with impossible jumps
+  rejected. Real-world km/h would need homography pitch calibration.
 
-- **Detection**: [Ultralytics YOLOv8n](https://github.com/ultralytics/ultralytics) (COCO person class)
-- **Tracking**: ByteTrack (via `model.track()`)
-- **Clustering**: scikit-learn KMeans (k=3: Team A, Team B, Officials)
-- **Dashboard**: Streamlit 1.60.0 with Plotly — provides `st.pills`, `st.html`, `st.segmented_control`
-- **Speed**: Pixel-space px/s with rolling smoothing (real-world km/h needs homography calibration — noted as stretch goal)
+## Known limitations
 
----
+- **ID switches:** occlusion or crossing paths can reset a player's
+  track ID. There is no appearance-based re-identification yet, so one
+  player can still appear as two tracks on longer clips.
+- **Pixel units and camera movement:** speed and distance are in
+  pixels, and a panning or zooming broadcast camera moves every
+  position on screen. Treat the numbers as relative comparisons within
+  one clip, not as real-world measurements.
+- **Team classifier:** works best when kits differ clearly. Similar
+  kits (for example light blue versus dark blue) rely on the lightness
+  difference, and neon goalkeeper kits plus a black referee kit can
+  confuse the officials cluster.
+- **Crowd:** the pitch-top filter and short-track cleaning reduce
+  stand detections, but side stands sit low in the frame and some
+  crowd tracks can still get through on wide shots.
+- **CPU speed:** detection is the slow part. Keep clips to 10 to 20
+  seconds on CPU and use the Fast preset first.
 
-## Known Limitations
+## Future work
 
-- **ID switches**: Occlusion or crossing paths can reset a player's track ID — this is a known limitation of detection-based tracking (no ReID).
-- **Pixel units**: Speed/distance are in pixels, not metres. Rankings are still valid relatively.
-- **Team classifier**: Works best when teams have clearly different jersey colours. k=3 separates officials automatically.
-- **CPU speed**: ~2–5 FPS on CPU for yolov8n — keep demo clips ≤ 20 sec.
-
----
-
-## Future Work
-
-### Appearance-based Re-Identification (ReID)
-
-The current ID-switch limitation is the most impactful unsolved problem in the pipeline.
-
-When two players cross paths or one is briefly occluded, ByteTrack can assign a new track ID to a player it already knew about — because the matching relies on bounding box overlap (IoU), not on what the player looks like. The result: one real player appears as two separate track IDs in the analytics, which inflates track counts and splits trajectories/stats.
-
-The concrete next step would be to integrate an **appearance-based Re-Identification model** alongside ByteTrack:
-
-- **Approach**: Use a lightweight OSNet-based ReID model (e.g. from [torchreid](https://github.com/KaiyangZhou/deep-person-reid)) to extract a feature embedding from each detected player crop, then match new detections to existing tracks by combining IoU *and* embedding similarity. When IoU fails, the appearance vector can still close the association.
-- **Integration point**: `src/detect_and_track.py` — after the ByteTrack assignment step, add a ReID re-association pass over "lost" tracks before they are marked as new IDs.
-- **Expected impact**: Significantly fewer spurious track ID splits in long clips or clips with dense player interaction. Downstream stats (distance, speed, formation) would reflect individual players more accurately.
-
-This is **future work** — it is not currently implemented in this codebase.
-
----
-
-## Results / Sample Output
-
-> Sample run on a Manchester City vs Chelsea highlight clip.
-
-| Metric | Sample Value |
-|---|---|
-| Players tracked (Team A) | 84 |
-| Players tracked (Team B) | 61 |
-| Officials detected | 9 |
-| Top speed (px/s) | 4336 |
-| Average speed (px/s) | 218 (Team A) / 225 (Team B) |
-| Sprint bursts (Team A) | 244 |
-| Sprint bursts (Team B) | 224 |
-| Estimated formation — Team A | ~1-1-1 |
-| Estimated formation — Team B | ~1-1-1 |
-| Key tactical moments detected | TBD |
-| Clip duration analysed | 91.7 sec |
-| Processing time (CPU) | TBD |
+Appearance-based re-identification (ReID) is the main unsolved problem:
+matching detections to tracks by what the player looks like, not just
+box overlap, would cut ID switches and the inflated track counts they
+cause. A lightweight colour-histogram stitching pass over fragmented
+tracks is the planned first step before any heavier ReID model. Other
+candidates: ball detection with a possession estimate, homography
+calibration for real km/h on fixed-camera footage, and a PDF match
+report export. None of these are implemented yet.
 
 ---
 
-## NOTE
-
-Because this demo clip used broadcast (TV-style) footage rather than a fixed tactical camera, frequent camera cuts and player occlusion inflated track counts well above the real 22 on-pitch players.It is a direct symptom of the ID-switch limitation described above, which the planned ReID integration is meant to fix.
----
-
-Made with ❤️ by shisht
+Made by shisht
