@@ -1,0 +1,21 @@
+name: Tests
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  unit-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      # Light dependency set on purpose: the unit tests cover the
+      # pure logic and must not need the ML stack (ultralytics,
+      # opencv, scikit-learn, streamlit).
+      - name: Install test dependencies
+        run: pip install numpy pandas scipy matplotlib pytest
+      - name: Run unit tests
+        run: python -m pytest tests/test_units.py -v
