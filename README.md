@@ -84,9 +84,7 @@ Every reliable track as a player card, filterable by team or referee.
 
 ## Live demo
 
-<!-- TODO: replace this line with the deployed URL once the Streamlit
-     Community Cloud app is live. -->
-Live demo link: to be added after deployment.
+Live demo: [tacticscope.streamlit.app](https://tacticscope.streamlit.app/)
 
 The demo runs on Streamlit Community Cloud's free tier: a small
 shared CPU with no GPU. It sleeps after a period without visitors,
