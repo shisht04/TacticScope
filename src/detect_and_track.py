@@ -13,6 +13,7 @@
 
 import argparse
 import csv
+import math
 import os
 import shutil
 import subprocess
@@ -88,40 +89,82 @@ def is_on_pitch(y2, frame_h, pitch_top_frac=0.28):
     return y2 >= pitch_top_frac * frame_h
 
 
+def _log_transcode(message):
+    # Print (flushed) so hosted logs, e.g. Streamlit Community
+    # Cloud, show why playback polish failed instead of failing
+    # silently. The user still just gets the original file.
+    print(f"[transcode] {message}", flush=True)
+
+
 def transcode_to_h264(video_path, timeout=600):
     # Browsers cannot play the mp4v codec OpenCV falls back to when
     # its H.264 (avc1) encoder is missing, which is the case on
     # headless Linux hosts: the clip shows "Unable to play media".
     # If ffmpeg is on PATH, re-encode the file in place as H.264
-    # with yuv420p and faststart so it plays inline. Returns True
-    # when the file was replaced. Any failure (no ffmpeg, bad
-    # input, timeout) leaves the original file untouched and
-    # returns False, so local runs without ffmpeg behave exactly
-    # as before and analysis never crashes over playback polish.
+    # (High profile, yuv420p, faststart) so it plays inline.
+    # Returns True when the file was replaced. Any failure leaves
+    # the original file untouched and returns False, so local runs
+    # without ffmpeg behave exactly as before and analysis never
+    # crashes over playback polish. Every failure path logs its
+    # reason via _log_transcode for the hosted logs.
     ffmpeg = shutil.which("ffmpeg")
-    if not ffmpeg or not os.path.exists(video_path):
+    if not ffmpeg:
+        _log_transcode("ffmpeg not found on PATH; keeping original "
+                       f"file {video_path}")
+        return False
+    if not os.path.exists(video_path):
+        _log_transcode(f"input missing, nothing to transcode: {video_path}")
         return False
     root, ext = os.path.splitext(video_path)
     tmp_path = root + "_h264_tmp" + (ext or ".mp4")
-    cmd = [
-        ffmpeg, "-y", "-i", video_path,
-        "-an",
-        # yuv420p needs even dimensions; trim at most one pixel.
-        "-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2",
-        "-c:v", "libx264", "-pix_fmt", "yuv420p",
-        "-preset", "veryfast", "-crf", "23",
-        "-movflags", "+faststart",
-        tmp_path,
-    ]
-    try:
-        result = subprocess.run(cmd, capture_output=True,
-                                timeout=timeout)
+
+    def build_cmd(with_level):
+        cmd = [
+            ffmpeg, "-y", "-i", video_path,
+            "-an",
+            # yuv420p needs even dimensions; trim at most one pixel.
+            "-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2",
+            "-c:v", "libx264", "-pix_fmt", "yuv420p",
+            # High profile is what browsers expect for H.264 in
+            # mp4. Level 4.0 covers up to 1080p30; larger or
+            # faster clips retry without a level cap below rather
+            # than failing outright.
+            "-profile:v", "high",
+        ]
+        if with_level:
+            cmd += ["-level", "4.0"]
+        cmd += ["-preset", "veryfast", "-crf", "23",
+                "-movflags", "+faststart", tmp_path]
+        return cmd
+
+    for with_level in (True, False):
+        try:
+            result = subprocess.run(build_cmd(with_level),
+                                    capture_output=True, text=True,
+                                    timeout=timeout)
+        except subprocess.TimeoutExpired:
+            _log_transcode(f"ffmpeg timed out after {timeout}s on "
+                           f"{video_path}; keeping original file")
+            break
+        except Exception as exc:  # e.g. ffmpeg vanished mid-run
+            _log_transcode(f"ffmpeg could not run ({exc!r}); "
+                           "keeping original file")
+            break
         if (result.returncode == 0 and os.path.exists(tmp_path)
                 and os.path.getsize(tmp_path) > 0):
             os.replace(tmp_path, video_path)
+            _log_transcode(
+                f"ok: {video_path} is now H.264 High profile "
+                f"({'level 4.0' if with_level else 'no level cap'}), "
+                f"{os.path.getsize(video_path)} bytes")
             return True
-    except Exception:
-        pass
+        tail = "\n".join((result.stderr or "").strip().splitlines()[-5:])
+        _log_transcode(
+            f"ffmpeg exit {result.returncode} "
+            f"({'level 4.0' if with_level else 'no level cap'}) "
+            f"on {video_path}; last stderr lines:\n{tail}")
+        # Only the level-capped attempt gets a retry; a second
+        # failure is final and the original file stays.
     try:
         if os.path.exists(tmp_path):
             os.remove(tmp_path)
@@ -186,7 +229,14 @@ def run_detection_and_tracking(video_path, output_dir="data/output",
     cap = cv2.VideoCapture(video_path)
     if not cap.isOpened():
         raise FileNotFoundError(f"Could not open video: {video_path}")
-    fps = cap.get(cv2.CAP_PROP_FPS) or 25
+    fps = cap.get(cv2.CAP_PROP_FPS)
+    if not fps or not math.isfinite(fps) or fps <= 0 or fps > 240:
+        # Some containers report 0, NaN or a bogus timebase here.
+        # A writer fps of 0 or thousands produces an unplayable
+        # annotated clip, so fall back to a sane broadcast rate.
+        print(f"Implausible container fps {fps!r}; assuming 25.",
+              flush=True)
+        fps = 25
     width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
     height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
     total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT)) or 1
@@ -200,7 +250,7 @@ def run_detection_and_tracking(video_path, output_dir="data/output",
     output_csv_path = os.path.join(output_dir, f"{video_name}_tracks.csv")
 
     # avc1 (H.264) plays in the browser; mp4v is the fallback.
-    writer_fps = fps / frame_stride
+    writer_fps = max(1.0, fps / frame_stride)
     writer = cv2.VideoWriter(output_video_path,
                              cv2.VideoWriter_fourcc(*"avc1"),
                              writer_fps, (width, height))

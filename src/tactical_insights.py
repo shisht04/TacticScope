@@ -254,7 +254,7 @@ def _formation_for_team(pts, own_goal_on_low, n_bands, min_players,
 
 
 def estimate_formation(tracks_df, frame_idx=None, team_col="team",
-                       n_bands=3, window_frames=50, min_players=7,
+                       n_bands=3, window_frames=150, min_players=7,
                        exclude_goalkeeper=True, axis="auto"):
     # Formation estimate from average positions over a window of
     # frames around frame_idx (default: a typical frame where both
@@ -282,14 +282,31 @@ def estimate_formation(tracks_df, frame_idx=None, team_col="team",
                 "team_a_hull": None, "team_b_hull": None}
 
     if frame_idx is None:
+        # Pick the frame where the smaller team is most visible
+        # (then the most players overall), not a median frame.
+        # Formation needs min_players averaged positions per team,
+        # and a typical frame can sit in a stretch where the far
+        # side is barely detected even when another stretch shows
+        # nearly both full teams. Ties go to the frame closest to
+        # the clip median, so the window is not needlessly pushed
+        # against either end. The default 150-frame window is in
+        # true video frames: at stride 3 on the 18s sample clip
+        # (760 frames, about 253 processed) it spans 50 processed
+        # frames, roughly 3.5 seconds, long enough for the
+        # min-observation filter to drop fragments while players
+        # still hold roughly one shape around kickoff.
         both = tracks_df[tracks_df[team_col].isin([0, 1])]
-        counts = (both.groupby("frame")[team_col].value_counts()
-                  .unstack(fill_value=0))
         frame_idx = int(tracks_df["frame"].median())
-        if 0 in counts.columns and 1 in counts.columns:
-            valid = counts[(counts[0] >= 4) & (counts[1] >= 4)]
-            if len(valid) > 0:
-                frame_idx = int(valid.index[len(valid) // 2])
+        if not both.empty:
+            counts = (both.groupby("frame")[team_col].value_counts()
+                      .unstack(fill_value=0)
+                      .reindex(columns=[0, 1], fill_value=0))
+            smaller = counts.min(axis=1)
+            total = counts.sum(axis=1)
+            best = counts[(smaller == smaller.max())
+                          & (total == total[smaller == smaller.max()].max())]
+            frame_idx = int(min(best.index,
+                                key=lambda f: abs(f - frame_idx)))
 
     # Stay inside one shot: averaging positions across a camera cut
     # mixes two different views of the pitch.
