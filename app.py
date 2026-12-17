@@ -698,12 +698,21 @@ def html_team_card(label, count, color, meta, badge_text=""):
     )
 
 
-def html_formation_card(label, color, formation_value, bands):
+def html_formation_card(label, color, formation_value, bands,
+                        players_visible=None, min_players=7):
     raw = str(formation_value or "")
     unknown = (not raw or raw.lower() == "unknown" or raw == "?"
                or (raw.isdigit() and int(raw) < 3))
     if unknown:
         big = "Not enough players visible to estimate"
+        # Say how close it was: averaged positions counted in the
+        # best window versus the minimum a shape call needs. The
+        # threshold itself stays where it is; this only explains
+        # the unknown instead of leaving it looking like a bug.
+        if players_visible is not None and players_visible < min_players:
+            big += (" (" + str(int(players_visible)) + " of "
+                    + str(int(min_players))
+                    + " needed in the best window)")
         big_size = "1.15rem"
         sub = "Too few players from this team are visible in the clip to estimate a shape."
     else:
@@ -1620,12 +1629,18 @@ if V == "Match Overview":
                                   "YOLOv8 detections with ByteTrack IDs"))
         vid_path = R.get("annotated_video", "")
         if vid_path and os.path.exists(vid_path):
+            # Serve by filesystem path, not in-memory bytes. On
+            # Streamlit Cloud the bytes route produced repeated
+            # ASGI media-serving errors and an unplayable player
+            # even for a valid H.264 file; registering the file by
+            # path lets Streamlit serve it itself. Absolute paths
+            # are supported, including the demo mode temp output
+            # directory outside the app root: media registration
+            # reads the file directly and is not limited to the
+            # app folder the way static file serving is.
+            st.video(vid_path, format="video/mp4")
             with open(vid_path, "rb") as vf:
                 vid_bytes = vf.read()
-            # Bytes plus an explicit mp4 format, not a filesystem
-            # path: hosted runs serve from ephemeral disk, and the
-            # explicit format stops the player guessing the type.
-            st.video(vid_bytes, format="video/mp4")
             # Inline playback can still fail on some browsers and
             # codecs, so the file itself is always one tap away.
             st.download_button(
@@ -1835,11 +1850,18 @@ elif V == "Tactical Story":
         for col, key, label, color in [(fc1, "team_a", "Team A", TA),
                                        (fc2, "team_b", "Team B", TB)]:
             data = formation.get(key, {}) or {}
+            # players_counted is 0 whenever the team fell below the
+            # minimum, so the honest count for the card is the
+            # averaged positions themselves.
+            positions = data.get("positions")
+            players_visible = (len(positions) if positions is not None
+                               else data.get("players_counted"))
             with col:
                 st.html(html_formation_card(
                     label, color,
                     data.get("formation", ""),
-                    data.get("bands", [])))
+                    data.get("bands", []),
+                    players_visible=players_visible))
     else:
         st.info("Not enough team data in this clip to estimate formations.")
 
