@@ -25,9 +25,9 @@ Team B navy and officials amber in every chart.
 ## Screenshots
 
 Interface preview on an 18 second tactical-camera sample clip. The
-counts visible in these screenshots are from that preview run only and
-are not published as measured pipeline results: see Sample numbers
-below for how real numbers will be produced and reported.
+counts visible in these screenshots are from that preview run only:
+the measured results from the shipped pipeline on the same clip are in
+Sample numbers below.
 
 ### Home
 
@@ -167,18 +167,40 @@ v2.1 fixes those specific problems:
 
 ## Sample numbers
 
-There are no sample metrics in this README right now, on purpose. The
-old table came from a long broadcast highlight clip and the numbers
-were not defensible, so it was removed rather than replaced with
-guessed ones. New numbers will be measured on a short continuous-shot
-clip and added here with the clip details and preset used.
+I ran the live demo on 17 December 2026 with the Balanced preset
+(yolov8n, image size 960, every third frame). The clip is 18
+seconds long, 1280x720, taken from a tactical camera at a
+second-half kickoff. The full pitch is visible, which makes it a
+hard clip: players on the far side are only a few pixels wide, so
+some of them get missed.
 
-To produce those numbers on a laptop with the dependencies installed:
+| Metric | What I got |
+|---|---|
+| Reliable tracks | 18 out of 30 detected |
+| Team split | Team A 10, Team B 7, plus the referee |
+| Formation estimate | Team A ~2-1-5, Team B ~2-2-3 |
+| Average speed | Team A 7.1 px/s, Team B 6.5 px/s |
+| Territory | Team A 53%, Team B 47% |
+| Time taken | Around 1.5 to 3 minutes on the free shared CPU |
+
+A few things to keep in mind. Speed is in pixels per second, not
+km/h. The camera moves during the clip and I have not calibrated
+the pitch, so converting it to km/h would just be making up a
+number. The formation is also only an estimate from average player
+positions, not the actual formation the teams lined up in.
+
+An older version of this README had a table with inflated numbers
+from a long broadcast clip, things like 150+ tracked players. Those
+numbers were wrong, so I removed them. I would rather publish
+smaller numbers that I can actually reproduce.
+
+To reproduce on a laptop with the dependencies installed, upload a
+short clip in the app, or run the pipeline directly:
 
 ```bash
 python src/detect_and_track.py --video data/videos/sample_18s.mp4 --model_name yolov8n.pt --imgsz 960 --conf 0.35 --frame_stride 3 --pitch_top_frac 0.28
 python src/analytics.py --csv data/output/sample_18s_tracks.csv
-python src/speed_estimator.py --csv data/output/sample_18s_tracks.csv --fps 60
+python src/speed_estimator.py --csv data/output/sample_18s_tracks.csv --fps 42
 python src/team_classifier.py --video data/videos/sample_18s.mp4 --csv data/output/sample_18s_tracks.csv
 ```
 
@@ -189,7 +211,7 @@ tacticscope/
   app.py                   Streamlit app, all five views
   requirements.txt         Runtime dependencies, CPU-only PyTorch
   requirements-dev.txt     Test-only dependencies (pytest)
-  packages.txt             System packages for Streamlit Cloud (libGL)
+  packages.txt             System packages for Streamlit Cloud (libGL, ffmpeg)
   .streamlit/config.toml   Light theme
   assets/                  README screenshots of the current UI
   tests/
