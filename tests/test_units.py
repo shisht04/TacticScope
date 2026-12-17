@@ -223,6 +223,44 @@ class TestFormation(unittest.TestCase):
         self.assertEqual(result["team_a"]["formation"], "4-4-2")
         self.assertEqual(result["team_b"]["formation"], "4-4-2")
 
+    def test_window_search_beats_best_frame_centering(self):
+        # Regression: the single most visible frame is a spike.
+        # Five steady players per team run throughout, five more
+        # per team only appear from frame 200, and six one-frame
+        # fragment tracks per team flash at frame 100. Frame 100
+        # shows 11 per team, more than any later frame's 10, so
+        # centring the 150-frame window there averages only the 5
+        # steady players once fragments fail the min-observation
+        # filter: unknown. A shifted window reaching the steady
+        # stretch averages 10 per team and must be found instead.
+        outfield_a = ([(220, y) for y in (120, 240, 360, 480)]
+                      + [(520, y) for y in (120, 240, 360, 480)]
+                      + [(820, 240), (820, 360)])
+        outfield_b = ([(980, y) for y in (120, 240, 360, 480)]
+                      + [(680, y) for y in (120, 240, 360, 480)]
+                      + [(380, 240), (380, 360)])
+        rows = []
+        track_id = 0
+        for team, positions in [(0, outfield_a), (1, outfield_b)]:
+            for i, (x, y) in enumerate(positions):
+                track_id += 1
+                start = 0 if i < 5 else 200
+                for f in range(start, 401):
+                    rows.append({"frame": f, "track_id": track_id,
+                                 "team": team, "cx": float(x),
+                                 "cy": float(y)})
+            for j in range(6):
+                track_id += 1
+                rows.append({"frame": 100, "track_id": track_id,
+                             "team": team, "cx": 100.0 + 50 * j,
+                             "cy": 60.0})
+        result = estimate_formation(pd.DataFrame(rows))
+        self.assertNotEqual(result["frame_used"], 100)
+        self.assertEqual(len(result["team_a"]["positions"]), 10)
+        self.assertEqual(len(result["team_b"]["positions"]), 10)
+        self.assertNotEqual(result["team_a"]["formation"], "unknown")
+        self.assertNotEqual(result["team_b"]["formation"], "unknown")
+
     def test_442_layout_along_y_for_behind_goal_view(self):
         # Same shape transposed: pitch length runs vertically.
         team_a = ([(300, 60)]
