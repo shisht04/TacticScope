@@ -1,6 +1,7 @@
 # TacticScope: football match analysis
 # Streamlit frontend. Pitch green on warm paper, flat cards.
 
+import base64
 import inspect
 import os
 import sys
@@ -1629,20 +1630,38 @@ if V == "Match Overview":
                                   "YOLOv8 detections with ByteTrack IDs"))
         vid_path = R.get("annotated_video", "")
         if vid_path and os.path.exists(vid_path):
-            # Serve by filesystem path, not in-memory bytes. On
-            # Streamlit Cloud the bytes route produced repeated
-            # ASGI media-serving errors and an unplayable player
-            # even for a valid H.264 file; registering the file by
-            # path lets Streamlit serve it itself. Absolute paths
-            # are supported, including the demo mode temp output
-            # directory outside the app root: media registration
-            # reads the file directly and is not limited to the
-            # app folder the way static file serving is.
-            st.video(vid_path, format="video/mp4")
             with open(vid_path, "rb") as vf:
                 vid_bytes = vf.read()
-            # Inline playback can still fail on some browsers and
-            # codecs, so the file itself is always one tap away.
+            # Bypass st.video: on Streamlit Cloud, Streamlit
+            # 1.60.0 with starlette 1.10.0 throws ASGI exceptions
+            # in media serving ("Expected ASGI message
+            # 'http.response.start', but got 'http.response.body'")
+            # through the gzip middleware, for both in-memory
+            # bytes and filesystem path, so a valid H.264 clip
+            # shows "Unable to play media". Embedding the clip as
+            # a base64 data URI in a plain HTML5 video element
+            # avoids the media route entirely. Revert to st.video
+            # once that upstream bug is fixed. The size cap keeps
+            # the page payload sane, since base64 inflates the
+            # file by about a third; larger clips use the
+            # Download button below instead.
+            embed_cap = 15 * 1024 * 1024
+            if len(vid_bytes) <= embed_cap:
+                encoded = base64.b64encode(vid_bytes).decode("ascii")
+                st.html(
+                    '<video controls playsinline preload="metadata" '
+                    'style="width:100%;height:auto;display:block;'
+                    'border-radius:12px;background:#000000;" '
+                    'src="data:video/mp4;base64,' + encoded + '">'
+                    '</video>')
+            else:
+                st.caption(
+                    "Annotated clip is "
+                    + str(round(len(vid_bytes) / (1024 * 1024), 1))
+                    + " MB, too large to embed here. Use the "
+                    "Download button below to watch it.")
+            # The file itself is always one tap away, embedded
+            # player or not.
             st.download_button(
                 "Download annotated clip",
                 data=vid_bytes,
