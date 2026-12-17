@@ -1591,7 +1591,17 @@ if V == "Match Overview":
         for i, (col, path) in enumerate(zip(thumb_cols, thumbs)):
             with col:
                 approx_sec = round((fstep * i) / fps_r, 1) if fps_r else 0
-                st.image(path, width="stretch")
+                # Embed as data URI: Streamlit Cloud media serving
+                # breaks st.image paths the same way it broke
+                # st.video (see annotated clip embed below).
+                with open(path, "rb") as thumb_file:
+                    thumb_b64 = base64.b64encode(
+                        thumb_file.read()).decode("ascii")
+                st.html(
+                    '<img src="data:image/jpeg;base64,' + thumb_b64
+                    + '" style="width:100%;height:auto;display:block;'
+                    + 'border-radius:10px;" alt="Key frame around '
+                    + str(approx_sec) + 's">')
                 st.caption("Around " + str(approx_sec) + "s")
 
     col_l, col_r = st.columns([6, 4], gap="large")
