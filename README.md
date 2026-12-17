@@ -82,6 +82,20 @@ Every reliable track as a player card, filterable by team or referee.
 
 ![Full Roster](assets/full-roster.png)
 
+## Live demo
+
+<!-- TODO: replace this line with the deployed URL once the Streamlit
+     Community Cloud app is live. -->
+Live demo link: to be added after deployment.
+
+The demo runs on Streamlit Community Cloud's free tier: a small
+shared CPU with no GPU. It sleeps after a period without visitors,
+so the first load can take a minute or two while it wakes up, and
+analysis is slower than on a laptop. Demo limits keep it usable for
+everyone: clips up to 30 seconds and 50 MB, Fast or Balanced preset
+only. For longer clips or the Quality preset, run it locally with
+the quick start below.
+
 ## Quick start
 
 ```bash
@@ -175,7 +189,9 @@ python src/team_classifier.py --video data/videos/sample_18s.mp4 --csv data/outp
 ```
 tacticscope/
   app.py                   Streamlit app, all five views
-  requirements.txt
+  requirements.txt         Runtime dependencies, CPU-only PyTorch
+  requirements-dev.txt     Test-only dependencies (pytest)
+  packages.txt             System packages for Streamlit Cloud (libGL)
   .streamlit/config.toml   Light theme
   assets/                  README screenshots of the current UI
   tests/

@@ -1,0 +1,4 @@
+# Test-only dependencies. Install alongside requirements.txt for the
+# pipeline tests, or on its own with numpy/pandas/scipy/matplotlib for
+# the synthetic unit tests (that is what CI does).
+pytest==9.1.1

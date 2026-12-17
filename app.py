@@ -197,6 +197,47 @@ PRESETS = {
     },
 }
 
+# Demo mode for the free Streamlit Community Cloud box (about 2 CPU
+# cores and 2.7 GB RAM, shared with other visitors). Set the
+# TACTICSCOPE_DEMO environment variable or secret to 1 on the cloud
+# app only. Local runs never set it, so local behaviour is unchanged:
+# all presets, no clip caps, outputs under data/output.
+# In demo mode the Quality preset is hidden (yolov8s at 1280 would
+# crawl and eat memory), clips are capped, and each run writes to its
+# own temp folder so two visitors analysing a clip with the same name
+# cannot overwrite each other.
+DEMO_MAX_SECONDS = 30
+DEMO_MAX_MB = 50
+
+
+def demo_mode():
+    flag = os.environ.get("TACTICSCOPE_DEMO", "")
+    if not flag:
+        try:
+            flag = str(st.secrets.get("TACTICSCOPE_DEMO", ""))
+        except Exception:
+            flag = ""
+    return flag.strip().lower() in ("1", "true", "yes")
+
+
+DEMO = demo_mode()
+PRESET_NAMES = ["Fast", "Balanced"] if DEMO else list(PRESETS.keys())
+
+
+def clip_duration_seconds(video_path):
+    """Clip length in seconds from the container, or None if unknown."""
+    try:
+        import cv2
+        cap = cv2.VideoCapture(video_path)
+        fps = cap.get(cv2.CAP_PROP_FPS)
+        frames = cap.get(cv2.CAP_PROP_FRAME_COUNT)
+        cap.release()
+        if fps and frames and fps > 0 and frames > 0:
+            return frames / fps
+    except Exception:
+        pass
+    return None
+
 
 # Role detection on top of the k-means team labels.
 # Goalkeeper: per team, the player who stays closest to a goal and moves
@@ -1166,17 +1207,31 @@ if st.session_state.results is None:
                     key="landing_upl",
                 )
                 if upl:
-                    tmp = os.path.join(tempfile.gettempdir(), upl.name)
-                    with open(tmp, "wb") as f:
-                        f.write(upl.read())
-                    lp_video = tmp
+                    if DEMO and upl.size > DEMO_MAX_MB * 1024 * 1024:
+                        st.error(
+                            "This demo accepts clips up to "
+                            + str(DEMO_MAX_MB) + " MB. Trim or compress "
+                            "the clip and try again.")
+                    else:
+                        # Unique temp name: two visitors uploading a
+                        # file with the same name must not collide.
+                        suffix = os.path.splitext(
+                            os.path.basename(upl.name))[1] or ".mp4"
+                        fd, tmp = tempfile.mkstemp(
+                            suffix=suffix, prefix="tacticscope_upload_")
+                        with os.fdopen(fd, "wb") as f:
+                            f.write(upl.read())
+                        lp_video = tmp
             else:
                 url_input = st.text_input(
                     "Paste a direct video URL (.mp4, .mov, .avi)",
                     placeholder="https://example.com/match_clip.mp4",
                     key="landing_url",
                 )
-                st.caption("Direct file links only. No YouTube or streaming sites. Max 500 MB.")
+                st.caption(
+                    "Direct file links only. No YouTube or streaming "
+                    "sites. Max " + str(DEMO_MAX_MB if DEMO else 500)
+                    + " MB.")
                 if url_input and url_input.strip():
                     st.session_state["_pending_url"] = url_input.strip()
                     lp_video = "__url__"
@@ -1186,17 +1241,25 @@ if st.session_state.results is None:
                 "720p or higher. The first run downloads the model weights, "
                 "so it takes a little longer."
             )
+            if DEMO:
+                st.caption(
+                    "Live demo on a free shared CPU: clips up to "
+                    + str(DEMO_MAX_SECONDS) + " seconds and "
+                    + str(DEMO_MAX_MB) + " MB, Fast or Balanced preset. "
+                    "Analysis takes a while here, that is the free tier, "
+                    "not a hang.")
 
             st.markdown("**Analysis speed**")
             preset_choice = st.radio(
                 "Analysis speed",
-                list(PRESETS.keys()),
+                PRESET_NAMES,
                 horizontal=True,
                 label_visibility="collapsed",
                 key="landing_preset",
             )
             preset_boxes = ""
-            for name, cfg in PRESETS.items():
+            for name in PRESET_NAMES:
+                cfg = PRESETS[name]
                 border = BRAND if name == preset_choice else LINE
                 tint = "#EEF4EE" if name == preset_choice else "#FFFFFF"
                 preset_boxes += (
@@ -1246,11 +1309,27 @@ if st.session_state.results is None:
                             raise ValueError(
                                 "No URL found. Paste a URL and try again.")
                         bar.progress(2, text="Downloading video...")
-                        lp_video = download_video_url(pending_url)
+                        lp_video = download_video_url(
+                            pending_url,
+                            max_mb=DEMO_MAX_MB if DEMO else 500)
                         url_tmp_path = lp_video
 
+                    if DEMO:
+                        duration = clip_duration_seconds(lp_video)
+                        if duration and duration > DEMO_MAX_SECONDS:
+                            raise ValueError(
+                                "This demo analyses clips up to "
+                                + str(DEMO_MAX_SECONDS) + " seconds; "
+                                "yours is about "
+                                + str(int(round(duration)))
+                                + " seconds. Trim it and try again, or "
+                                "run TacticScope locally for longer clips.")
+
+                    output_dir = (
+                        tempfile.mkdtemp(prefix="tacticscope_out_")
+                        if DEMO else os.path.join("data", "output"))
                     st.session_state.results = run_pipeline(
-                        lp_video, os.path.join("data", "output"), fps_val_lp,
+                        lp_video, output_dir, fps_val_lp,
                         lambda p, m: bar.progress(p, text=m),
                         preset=preset_choice,
                     )
@@ -1478,7 +1557,10 @@ if V == "Match Overview":
 
     thumbs = [p for p in R.get("thumb_paths", []) if os.path.exists(p)]
     if not thumbs:
-        thumb_dir = os.path.join("data", "output", "thumbs")
+        # Fallback only: look next to this run's annotated video, never
+        # in a shared folder another visitor's run may have written to.
+        ann_dir = os.path.dirname(R.get("annotated_video") or "")
+        thumb_dir = os.path.join(ann_dir, "thumbs") if ann_dir else ""
         vname_r = R.get("video_name", "")
         if os.path.isdir(thumb_dir) and vname_r:
             import glob
