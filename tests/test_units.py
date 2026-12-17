@@ -193,6 +193,36 @@ class TestFormation(unittest.TestCase):
         self.assertTrue(result["team_a"]["goalkeeper_excluded"])
         self.assertEqual(result["team_a"]["players_counted"], 10)
 
+    def test_best_frame_beats_sparse_median_frame(self):
+        # Early stretch shows only 4 per team, later stretch shows
+        # full 4-4-2 sides. The old median-valid-frame pick landed
+        # in the sparse stretch and reported unknown; selection
+        # must maximise the smaller team's visible count instead.
+        team_a = ([(60, 300)]
+                  + [(220, y) for y in (120, 240, 360, 480)]
+                  + [(520, y) for y in (120, 240, 360, 480)]
+                  + [(820, 240), (820, 360)])
+        team_b = ([(1140, 300)]
+                  + [(980, y) for y in (120, 240, 360, 480)]
+                  + [(680, y) for y in (120, 240, 360, 480)]
+                  + [(380, 240), (380, 360)])
+        rows = []
+        track_id = 0
+        for team, positions in [(0, team_a), (1, team_b)]:
+            for i, (x, y) in enumerate(positions):
+                track_id += 1
+                # First four tracks per team are visible throughout;
+                # the rest only appear from frame 200 on.
+                start = 0 if i < 4 else 200
+                for f in range(start, 300):
+                    rows.append({"frame": f, "track_id": track_id,
+                                 "team": team, "cx": float(x),
+                                 "cy": float(y)})
+        result = estimate_formation(pd.DataFrame(rows))
+        self.assertGreaterEqual(result["frame_used"], 200)
+        self.assertEqual(result["team_a"]["formation"], "4-4-2")
+        self.assertEqual(result["team_b"]["formation"], "4-4-2")
+
     def test_442_layout_along_y_for_behind_goal_view(self):
         # Same shape transposed: pitch length runs vertically.
         team_a = ([(300, 60)]
