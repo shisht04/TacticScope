@@ -19,7 +19,8 @@ sys.path.insert(0, os.path.join(_ROOT, "src"))
 
 from analytics import clean_tracks, compute_distance_per_track, flag_reliable_tracks
 from detect_and_track import (frame_histogram, is_on_pitch,
-                              is_plausible_person_box, is_scene_cut)
+                              is_plausible_person_box, is_scene_cut,
+                              transcode_to_h264)
 from speed_estimator import compute_speed_summary, run_speed_estimation
 from tactical_insights import estimate_formation
 from team_classifier import (bgr_to_hsv, crop_jersey_region,
@@ -340,6 +341,26 @@ class TestBlueKits(unittest.TestCase):
         # Neither should be mistaken for grass and filtered to nothing.
         self.assertIsNotNone(light_colour)
         self.assertIsNotNone(dark_colour)
+
+
+class TestTranscodeFallback(unittest.TestCase):
+    # Playback polish must never break analysis: without ffmpeg, or
+    # with a missing file, the helper is a no-op returning False.
+    def test_no_ffmpeg_leaves_file_untouched(self):
+        import tempfile
+        from unittest import mock
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "clip_annotated.mp4")
+            with open(path, "wb") as f:
+                f.write(b"original-bytes")
+            with mock.patch("detect_and_track.shutil.which",
+                            return_value=None):
+                self.assertFalse(transcode_to_h264(path))
+            with open(path, "rb") as f:
+                self.assertEqual(f.read(), b"original-bytes")
+
+    def test_missing_file_returns_false(self):
+        self.assertFalse(transcode_to_h264("/nonexistent/clip.mp4"))
 
 
 if __name__ == "__main__":
