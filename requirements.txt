@@ -19,6 +19,10 @@ torchvision==0.24.0+cpu
 # so the cv2 files cannot skew, and packages.txt provides libGL for
 # the GUI build on Linux cloud hosts.
 ultralytics==8.4.104
+# ByteTrack's linear-assignment solver (provides the lap module).
+# Ultralytics tries to auto-install it at tracking time, which fails
+# on Streamlit Community Cloud, so it must be pinned here.
+lapx==0.13.1
 opencv-python-headless==5.0.0.93
 opencv-python==5.0.0.93
 numpy==2.5.1
