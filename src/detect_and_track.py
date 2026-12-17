@@ -14,6 +14,8 @@
 import argparse
 import csv
 import os
+import shutil
+import subprocess
 
 import numpy as np
 
@@ -84,6 +86,48 @@ def is_on_pitch(y2, frame_h, pitch_top_frac=0.28):
     if not pitch_top_frac or pitch_top_frac <= 0:
         return True
     return y2 >= pitch_top_frac * frame_h
+
+
+def transcode_to_h264(video_path, timeout=600):
+    # Browsers cannot play the mp4v codec OpenCV falls back to when
+    # its H.264 (avc1) encoder is missing, which is the case on
+    # headless Linux hosts: the clip shows "Unable to play media".
+    # If ffmpeg is on PATH, re-encode the file in place as H.264
+    # with yuv420p and faststart so it plays inline. Returns True
+    # when the file was replaced. Any failure (no ffmpeg, bad
+    # input, timeout) leaves the original file untouched and
+    # returns False, so local runs without ffmpeg behave exactly
+    # as before and analysis never crashes over playback polish.
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg or not os.path.exists(video_path):
+        return False
+    root, ext = os.path.splitext(video_path)
+    tmp_path = root + "_h264_tmp" + (ext or ".mp4")
+    cmd = [
+        ffmpeg, "-y", "-i", video_path,
+        "-an",
+        # yuv420p needs even dimensions; trim at most one pixel.
+        "-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2",
+        "-c:v", "libx264", "-pix_fmt", "yuv420p",
+        "-preset", "veryfast", "-crf", "23",
+        "-movflags", "+faststart",
+        tmp_path,
+    ]
+    try:
+        result = subprocess.run(cmd, capture_output=True,
+                                timeout=timeout)
+        if (result.returncode == 0 and os.path.exists(tmp_path)
+                and os.path.getsize(tmp_path) > 0):
+            os.replace(tmp_path, video_path)
+            return True
+    except Exception:
+        pass
+    try:
+        if os.path.exists(tmp_path):
+            os.remove(tmp_path)
+    except OSError:
+        pass
+    return False
 
 
 def _try_reset_tracker(model):
@@ -220,6 +264,12 @@ def run_detection_and_tracking(video_path, output_dir="data/output",
 
     cap.release()
     writer.release()
+
+    # The annotated clip is the one video the UI plays in the
+    # browser, so make sure it is H.264 when ffmpeg is available
+    # (packages.txt installs it on Streamlit Community Cloud).
+    if transcode_to_h264(output_video_path):
+        print("Annotated video transcoded to H.264 for browser playback.")
 
     fieldnames = ["frame", "track_id", "x1", "y1", "x2", "y2",
                   "cx", "cy", "conf", "shot_id"]
