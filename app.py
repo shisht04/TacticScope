@@ -1245,14 +1245,21 @@ if st.session_state.results is None:
                 st.caption(
                     "Live demo on a free shared CPU: clips up to "
                     + str(DEMO_MAX_SECONDS) + " seconds and "
-                    + str(DEMO_MAX_MB) + " MB, Fast or Balanced preset. "
+                    + str(DEMO_MAX_MB) + " MB. Balanced is recommended "
+                    "for whole-pitch tactical clips. Fast suits close-up "
+                    "broadcast clips but can miss far-side players. "
                     "Analysis takes a while here, that is the free tier, "
                     "not a hang.")
 
             st.markdown("**Analysis speed**")
+            # Demo defaults to Balanced: at Fast's image size 640 the
+            # far-side players in a whole-pitch clip are a few pixels
+            # wide and mostly missed, which reads as a broken demo.
+            # Locally Fast stays the default for laptop speed.
             preset_choice = st.radio(
                 "Analysis speed",
                 PRESET_NAMES,
+                index=PRESET_NAMES.index("Balanced") if DEMO else 0,
                 horizontal=True,
                 label_visibility="collapsed",
                 key="landing_preset",
