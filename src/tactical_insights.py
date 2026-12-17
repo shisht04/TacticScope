@@ -253,6 +253,92 @@ def _formation_for_team(pts, own_goal_on_low, n_bands, min_players,
     return result
 
 
+def _best_formation_window(tracks_df, both, team_col, half, median_frame):
+    # Search candidate averaging windows and return the centre (and
+    # shot) whose window yields the most averaged positions for the
+    # smaller team, then the most overall. This optimises exactly
+    # what the min_players threshold measures: tracks with at least
+    # min_obs observations inside the window, within one shot.
+    # Centring on the single most visible frame is not the same
+    # thing: that frame can be a brief spike of fragment tracks
+    # that the min-observation filter then throws away, while a
+    # shifted window holds both teams steadily.
+    #
+    # Cost: candidate centres are actual processed frames stepped
+    # by at least 25 true frames, with the step widened so there
+    # are never more than about 240 candidates however long the
+    # clip is. Counting is vectorised per track over all candidate
+    # windows (two searchsorted calls per track), so the search is
+    # O(tracks x candidates) with a small constant, not a rescan
+    # of the whole tracks table per candidate.
+    frames = np.sort(both["frame"].unique())
+    span = int(frames[-1] - frames[0])
+    step = max(25, span // 240)
+    centers = [int(frames[0])]
+    for f in frames[1:]:
+        if int(f) - centers[-1] >= step:
+            centers.append(int(f))
+    if centers[-1] != int(frames[-1]):
+        centers.append(int(frames[-1]))
+    centers = np.array(centers, dtype=float)
+    lo = centers - half
+    hi = centers + half
+
+    # Shot at each candidate centre: the modal shot among team
+    # rows on that frame, matching the single-shot constraint the
+    # averaging step applies. No shot column means one group.
+    both = both.copy()
+    if "shot_id" in both.columns:
+        both["_shot"] = both["shot_id"].fillna(-1)
+        vc = (both.groupby(["frame", "_shot"]).size()
+              .reset_index(name="n")
+              .sort_values(["frame", "n"], ascending=[True, False])
+              .drop_duplicates("frame"))
+        shot_at = dict(zip(vc["frame"], vc["_shot"]))
+        center_shots = [shot_at.get(int(c), -1) for c in centers]
+    else:
+        both["_shot"] = -1
+        center_shots = [-1] * len(centers)
+
+    # Per team and shot: distinct processed frames (for the
+    # min-observation rule) and each track's observation frames.
+    distinct = {}
+    track_frames = {}
+    for (team_id, shot), sub in both.groupby([team_col, "_shot"]):
+        distinct[(team_id, shot)] = np.sort(sub["frame"].unique())
+        track_frames[(team_id, shot)] = [
+            np.sort(g["frame"].to_numpy(dtype=float))
+            for _, g in sub.groupby("track_id")]
+
+    counts = np.zeros((2, len(centers)), dtype=int)
+    for shot in set(center_shots):
+        idx = np.array([i for i, s in enumerate(center_shots)
+                        if s == shot])
+        for team_id in (0, 1):
+            key = (team_id, shot)
+            if key not in distinct:
+                continue
+            d_frames = distinct[key]
+            d_count = (np.searchsorted(d_frames, hi[idx], side="right")
+                       - np.searchsorted(d_frames, lo[idx], side="left"))
+            # Same rule as _average_positions.
+            min_obs = np.where(d_count >= 10, 3, 1)
+            for obs_frames in track_frames[key]:
+                obs = (np.searchsorted(obs_frames, hi[idx], side="right")
+                       - np.searchsorted(obs_frames, lo[idx], side="left"))
+                counts[team_id, idx] += (obs >= min_obs)
+
+    smaller = counts.min(axis=0)
+    total = counts.sum(axis=0)
+    best_i = max(range(len(centers)),
+                 key=lambda i: (int(smaller[i]), int(total[i]),
+                                -abs(int(centers[i]) - median_frame)))
+    shot_value = center_shots[best_i]
+    if "shot_id" not in tracks_df.columns:
+        shot_value = None
+    return int(centers[best_i]), shot_value
+
+
 def estimate_formation(tracks_df, frame_idx=None, team_col="team",
                        n_bands=3, window_frames=150, min_players=7,
                        exclude_goalkeeper=True, axis="auto"):
@@ -281,42 +367,31 @@ def estimate_formation(tracks_df, frame_idx=None, team_col="team",
         return {"frame_used": 0, "team_a": dict(empty), "team_b": dict(empty),
                 "team_a_hull": None, "team_b_hull": None}
 
+    half = max(0, window_frames // 2)
+    shot_value = None
     if frame_idx is None:
-        # Pick the frame where the smaller team is most visible
-        # (then the most players overall), not a median frame.
-        # Formation needs min_players averaged positions per team,
-        # and a typical frame can sit in a stretch where the far
-        # side is barely detected even when another stretch shows
-        # nearly both full teams. Ties go to the frame closest to
+        # Search candidate windows for the one whose averaged
+        # positions clear min_players for both teams by the widest
+        # margin, instead of centring on one best frame. The
+        # default 150-frame window is in true video frames: at
+        # stride 3 on the 18s sample clip (760 frames, about 253
+        # processed) it spans 50 processed frames, roughly 3.5
+        # seconds, long enough for the min-observation filter to
+        # drop fragments while players still hold roughly one
+        # shape around kickoff. Ties go to the centre closest to
         # the clip median, so the window is not needlessly pushed
-        # against either end. The default 150-frame window is in
-        # true video frames: at stride 3 on the 18s sample clip
-        # (760 frames, about 253 processed) it spans 50 processed
-        # frames, roughly 3.5 seconds, long enough for the
-        # min-observation filter to drop fragments while players
-        # still hold roughly one shape around kickoff.
+        # against either end.
         both = tracks_df[tracks_df[team_col].isin([0, 1])]
         frame_idx = int(tracks_df["frame"].median())
         if not both.empty:
-            counts = (both.groupby("frame")[team_col].value_counts()
-                      .unstack(fill_value=0)
-                      .reindex(columns=[0, 1], fill_value=0))
-            smaller = counts.min(axis=1)
-            total = counts.sum(axis=1)
-            best = counts[(smaller == smaller.max())
-                          & (total == total[smaller == smaller.max()].max())]
-            frame_idx = int(min(best.index,
-                                key=lambda f: abs(f - frame_idx)))
-
-    # Stay inside one shot: averaging positions across a camera cut
-    # mixes two different views of the pitch.
-    shot_value = None
-    if "shot_id" in tracks_df.columns:
+            frame_idx, shot_value = _best_formation_window(
+                tracks_df, both, team_col, half, frame_idx)
+    elif "shot_id" in tracks_df.columns:
+        # Stay inside one shot: averaging positions across a camera
+        # cut mixes two different views of the pitch.
         at_frame = tracks_df[tracks_df["frame"] == frame_idx]
-        if not at_frame.empty:
+        if not at_frame.empty and at_frame["shot_id"].notna().any():
             shot_value = at_frame["shot_id"].mode().iloc[0]
-
-    half = max(0, window_frames // 2)
     positions = {}
     for team_id, key in [(0, "team_a"), (1, "team_b")]:
         positions[key] = _average_positions(
