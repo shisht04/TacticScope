@@ -1621,7 +1621,20 @@ if V == "Match Overview":
         vid_path = R.get("annotated_video", "")
         if vid_path and os.path.exists(vid_path):
             with open(vid_path, "rb") as vf:
-                st.video(vf.read(), format="video/mp4")
+                vid_bytes = vf.read()
+            # Bytes plus an explicit mp4 format, not a filesystem
+            # path: hosted runs serve from ephemeral disk, and the
+            # explicit format stops the player guessing the type.
+            st.video(vid_bytes, format="video/mp4")
+            # Inline playback can still fail on some browsers and
+            # codecs, so the file itself is always one tap away.
+            st.download_button(
+                "Download annotated clip",
+                data=vid_bytes,
+                file_name=os.path.basename(vid_path),
+                mime="video/mp4",
+                key="download_annotated_clip",
+            )
         else:
             st.caption("Video not found. Re-run the analysis to generate it.")
 
